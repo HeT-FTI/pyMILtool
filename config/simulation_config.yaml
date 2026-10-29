@@ -2,10 +2,10 @@
 
 simulation:
   start_time: 0.0          # 仿真起始时间 (s)
-  stop_time: 7200.0        # 仿真结束时间 (s)，例如 7200s (2小时)
-  step_size: 1.0           # 物理模型 FMU 仿真步长 (s)
-  control_period: 2.0      # 控制算法计算周期 (s)，如 2s 计算一次频率
-  log_interval: 1.0        # 数据记录间隔 (s)
+  stop_time: 5.0*24.0*3600.0   # 仿真结束时间 (s)；支持填算式，等价于 432000.0（5天）
+  step_size: 5.0           # 物理模型 FMU 仿真步长 (s)
+  control_period: 10.0      # 控制算法计算周期 (s)，必须是 step_size 的整数倍，否则启动时会自动对齐并提示
+  log_interval: 1.0        # 数据记录间隔 (s) —— 说明：当前版本未生效，打印间隔由总步数自动计算
 
 # 模型与算法接口配置
 models:
@@ -14,7 +14,7 @@ models:
     inputs:
       Tamb_db_C: "Tamb_db_C"   # 环境干球温度
       RH: "RH"                 # 环境相对湿度 (0~100)
-      T_wat_C: "Twat_C"        # 蒸发/冷凝水进水温度（来自泳池水温反馈）
+      T_wat_C: "T_wat_C"       # 蒸发/冷凝水进水温度（来自泳池水温反馈）
       freq_Hz: "freq_Hz"       # 压缩机运行频率
     outputs:
       Q_HP: "Q_HP"             # 热泵制热量 (W)
@@ -24,7 +24,7 @@ models:
     inputs:
       Q_hp_W: "Q_hp_W"         # 热泵制热量输入 (W)
       Tamb_db_C: "Tamb_db_C"   # 泳池环境温度 (℃)
-      h_conv_in: 400.0          # 对流换热系数 (W/K)
+      h_conv_in: 400.0         # 对流换热系数 (W/K)，数值参数：仅初始化时写入一次
     outputs:
       Twat_C: "Twat_C"         # 泳池水温输出 (℃)
 
@@ -57,3 +57,8 @@ output:
   output_dir: "results"
   save_csv: true
   save_plot: true
+
+# 注意：下方的变量名映射仅作说明/文档用途。
+# 实际读写 FMU 使用的是 core/co_simulator.py 顶部的 HP_IN_* / TANK_* 常量，
+# 并在仿真启动时自动校验 FMU 中是否存在这些变量，不匹配会立即报错。
+# 如需适配新 FMU，请同时更新常量与这里的映射说明.

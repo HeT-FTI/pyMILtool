@@ -1,7 +1,19 @@
 """
 热泵泳池机控制算法 + 双 FMU 联合仿真虚拟实验室主入口程序
+
+参数说明：
+所有参数只需在simulation_config.yaml中配置即可,main.py中的数值为yaml中缺省时的保底默认值。
+dict.get(key, default) 的语义是：键存在就返回键的值，键不存在才返回 default。
+以freq_min=ctrl_cfg.get("freq_min", 20.0)为例，
+既然 YAML 里写了 freq_min: 20.0，那个 20.0 兜底值永远被忽略。
+
+另外，config, stop_time, step-size, target_temp四个参数支持在命令行中修改，
+对这四个参数，命令行中输入的数值具有最高优先级。对应代码在parser.add_argument中。
 """
 import os
+import re
+import ast
+import operator
 import argparse
 import yaml
 import pandas as pd
@@ -12,12 +24,69 @@ from core.co_simulator import CoSimulator
 from visualization.visualizer import Visualizer
 
 
+# ---------------------------------------------------------------------------
+# 配置中的算式支持
+# YAML 不会计算公式，`stop_time: 5.0*24.0*3600.0` 会被读成字符串。
+# 这里用 ast 白名单方式安全求值（只允许数字与 + - * / // % ** 和括号）,
+# 使配置里可以直接写算式，等价于写成 432000.0。
+# ---------------------------------------------------------------------------
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_ARITH_CHARS = set("0123456789.+-*/%() \t")
+_ARITH_OPERATORS = set("+-*/%")
+
+
+def _eval_arith(expr: str) -> float:
+    """对纯数字算式安全求值，非法表达式抛 ValueError"""
+    def _walk(node):
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                return node.value
+            raise ValueError(f"不支持的常量: {node.value!r}")
+        if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+            return _BIN_OPS[type(node.op)](_walk(node.left), _walk(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+            return _UNARY_OPS[type(node.op)](_walk(node.operand))
+        raise ValueError(f"不支持的语法: {ast.dump(node)}")
+
+    return float(_walk(ast.parse(expr, mode="eval").body))
+
+
+def _resolve_expressions(obj):
+    """
+    递归遍历配置字典/列表，把"数字算式字符串"转换为数值。
+    仅对形如 5.0*24*3600 的表达式生效，普通字符串（路径、模型名等）原样保留。
+    """
+    if isinstance(obj, dict):
+        return {k: _resolve_expressions(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_resolve_expressions(v) for v in obj]
+    if isinstance(obj, str):
+        s = obj.strip()
+        # 必须只含数字/小数点/运算符/括号，且真的含运算符，避免误伤版本号、文件名等
+        if s and set(s) <= _ARITH_CHARS and (set(s) & _ARITH_OPERATORS) and any(c.isdigit() for c in s):
+            try:
+                return _eval_arith(s)
+            except (ValueError, SyntaxError, ZeroDivisionError, TypeError):
+                return obj
+    return obj
+
+
 def load_config(config_path: str = "config/simulation_config.yaml") -> dict:
-    """读取 YAML 配置文件"""
+    """读取 YAML 配置文件，并支持数值字段填写算式（如 5.0*24*3600）"""
     if not os.path.exists(config_path):
         raise FileNotFoundError(f"未找到配置文件: {config_path}")
     with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        cfg = yaml.safe_load(f)
+    return _resolve_expressions(cfg)
 
 
 def main():
@@ -37,9 +106,9 @@ def main():
     output_cfg = cfg.get("output", {})
 
     # 覆盖命令行指定参数
-    stop_time = 3600*24*5 #args.stop_time if args.stop_time is not None else sim_cfg.get("stop_time", 7200.0)
-    step_size = 10 #args.step_size if args.step_size is not None else sim_cfg.get("step_size", 1.0)
-    control_period = 20 #sim_cfg.get("control_period", 1.0)
+    stop_time = args.stop_time if args.stop_time is not None else sim_cfg.get("stop_time", 7200.0)
+    step_size = args.step_size if args.step_size is not None else sim_cfg.get("step_size", 1.0)
+    control_period = sim_cfg.get("control_period", 1.0)
     start_time = sim_cfg.get("start_time", 0.0)
 
     target_temp = args.target_temp if args.target_temp is not None else ctrl_cfg.get("target_temp", 28.0)
@@ -52,7 +121,7 @@ def main():
         c_cond = weather_cfg.get("constant_condition", {})
         weather_provider = ConstantWeatherProvider(
             tamb_db=c_cond.get("Tamb_db_C", 25.0),
-            rh=c_cond.get("RH", c_cond.get("RH", 70.0)),
+            rh=c_cond.get("RH", 70.0),
             tamb_pool=c_cond.get("Tamb_pool_C", 25.0)
         )
 
@@ -78,7 +147,6 @@ def main():
     h_conv = models_cfg.get("tank_fmu", {}).get("inputs", {}).get("h_conv_in", 200.0)
 
     print(f">>> 使用的热泵 FMU 路径: {hp_fmu_path}")
-    print(h_conv)
     simulator = CoSimulator(
         hp_fmu_path=hp_fmu_path,
         tank_fmu_path=tank_fmu_path,
