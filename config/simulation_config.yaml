@@ -1,0 +1,59 @@
+# 热泵泳池机虚拟实验室 - 联合仿真全局配置
+
+simulation:
+  start_time: 0.0          # 仿真起始时间 (s)
+  stop_time: 7200.0        # 仿真结束时间 (s)，例如 7200s (2小时)
+  step_size: 1.0           # 物理模型 FMU 仿真步长 (s)
+  control_period: 2.0      # 控制算法计算周期 (s)，如 2s 计算一次频率
+  log_interval: 1.0        # 数据记录间隔 (s)
+
+# 模型与算法接口配置
+models:
+  hp_fmu:
+    path: "FMU_HP_fit_byAI.fmu"
+    inputs:
+      Tamb_db_C: "Tamb_db_C"   # 环境干球温度
+      RH: "RH"                 # 环境相对湿度 (0~100)
+      T_wat_C: "Twat_C"        # 蒸发/冷凝水进水温度（来自泳池水温反馈）
+      freq_Hz: "freq_Hz"       # 压缩机运行频率
+    outputs:
+      Q_HP: "Q_HP"             # 热泵制热量 (W)
+
+  tank_fmu:
+    path: "FMU_Tank_Qhp.fmu"
+    inputs:
+      Q_hp_W: "Q_hp_W"         # 热泵制热量输入 (W)
+      Tamb_db_C: "Tamb_db_C"   # 泳池环境温度 (℃)
+      h_conv_in: 400.0          # 对流换热系数 (W/K)
+    outputs:
+      Twat_C: "Twat_C"         # 泳池水温输出 (℃)
+
+# 环境工况输入配置
+weather:
+  source_type: "csv"       # "csv" 或 "constant"
+  csv_file: "data/weather_sample.csv"
+  constant_condition:
+    Tamb_db_C: 25.0        # 干球温度 (℃)
+    RH: 70.0               # 相对湿度 (%, 0~100)
+    Tamb_pool_C: 25.0      # 泳池环境温度 (℃)
+
+# 泳池温控算法配置
+controller:
+  target_temp: 28.0        # 目标水温设定值 (℃)
+  freq_min: 20.0           # 压缩机最低运行频率 (Hz)
+  freq_max: 90.0           # 压缩机最高运行频率 (Hz)
+  freq_init: 55.0          # 初始启动频率 (Hz)
+  deadband: 0.3            # 达到目标水温后的启停死区 (±℃)
+  max_ramp_rate: 1.0       # 最大频率变化速率 (Hz/s)
+  pid:
+    kp: 10.0               # 比例增益
+    ki: 0.05               # 积分增益
+    kd: 2.0                # 微分增益
+    integral_min: -20.0    # 积分抗饱和下限
+    integral_max: 30.0     # 积分抗饱和上限
+
+# 输出与结果保存
+output:
+  output_dir: "results"
+  save_csv: true
+  save_plot: true
