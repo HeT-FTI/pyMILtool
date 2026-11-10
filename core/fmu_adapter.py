@@ -143,6 +143,9 @@ class FMUAdapter:
         :param current_time: 当前通信点时间 (s)
         :param step_size: 通信步长 (s)
         :return: 步进是否成功
+
+        注：fmpy 的 FMU2Slave.doStep() 不返回状态码（返回 None），
+        只有部分版本会返回整数状态。因此 None 视为成功，整数则按 fmi2OK == 0 判断。
         """
         if not self.is_initialized:
             raise RuntimeError(f"FMU 实例 [{self.instance_name}] 尚未初始化，无法单步仿真")
@@ -151,8 +154,7 @@ class FMUAdapter:
             currentCommunicationPoint=current_time,
             communicationStepSize=step_size
         )
-        # fmi2OK = 0
-        return status == 0
+        return True if status is None else status == 0
 
     def terminate(self):
         """终止仿真并释放 FMU 实例资源"""

@@ -1,194 +1,279 @@
-# 热泵泳池机控制算法与联合模型 FMU 闭环联合仿真虚拟实验室 (pyMILtool)
+# pyMILtool Block 版：可插拔算法的 MIL 联合仿真框架
 
-本项目是一个基于 Python 的**模型在环 (Model-in-the-Loop, MIL) 联合仿真虚拟实验室**。
-它将以下两部分进行动态闭环联合仿真：
-1. **控制算法 (Python)**：以环境干球温度、相对湿度 RH (0~100)、冷凝器侧进水温度（泳池水温反馈）为输入，实时计算输出压缩机运行频率。
-2. **联合模型 FMU (`FMU_HP_Tank_RLF.fmu`)**：输入压缩机频率、环境工况与换热参数，内部同时求解热泵性能与泳池水体热力学，输出泳池水温 `Twat_C`、制热量 `Q_HP_W` 与压缩机功率 `Power_HP_W`。
+在原有"单 FMU + 单控制器"引擎的基础上重写的**统一 Block 架构**版本。
+
+核心变化：物理模型、控制算法、乃至将来接入的任何算法，都实现同一套 Block 协议，
+由 YAML 描述"有哪些节点、谁连谁、按什么顺序算、结果出哪些列"。
+因此**换算法、换模型、加算法对比都只改配置，不改引擎代码**。
 
 ---
 
-## 1. 联合仿真闭环架构
+## 1. 架构
 
 ```mermaid
 flowchart LR
-    Weather["气象环境工况<br/>(CSV时序 / 阶跃数据)<br/>Tamb_db, RH (0~100)"]
-    
-    subgraph Controller_Block ["Python 控制算法 (MIL 核心)"]
-        Controller["变频控制算法 / PID / 状态机<br/>输入: Tamb_db, RH (0~100), Twat_in<br/>输出: freq_Hz"]
+    Weather["weather 信号源<br/>CSV 时序 / 常数工况"]
+
+    subgraph Graph["仿真图 (YAML 描述)"]
+        direction LR
+        Algo["algo<br/>type: python<br/>任意 Python 算法类"]
+        Plant["plant<br/>type: fmu<br/>FMI 2.0 Co-Simulation"]
     end
 
-    subgraph FMU_Block ["Dymola FMU: 热泵 + 泳池联合模型"]
-        FMU["FMU_HP_Tank_RLF.fmu<br/>输入: Tamb_db_C, RH_pct (0~100), freq_Hz, UA_in, Twat_init_C<br/>输出: Twat_C (℃), Q_HP_W (W), Power_HP_W (W)"]
-    end
-
-    Weather -->|Tamb_db, RH| Controller
-    Weather -->|Tamb_db, RH| FMU
-
-    Controller -->|freq_Hz| FMU
-    FMU -->|水温反馈 Twat_C| Controller
+    Weather -->|"weather.Tamb_db_C / weather.RH"| Algo
+    Algo -->|"algo.freq_Hz"| Plant
+    Plant -->|"plant.Twat_C (上一周期值)"| Algo
+    Plant --> Columns["columns<br/>结果列 (信号 + 算式)"]
+    Algo --> Columns
+    Columns --> Out["CSV / 曲线 / 指标"]
 ```
 
-> 说明：新 FMU 已把热泵与泳池合并，水温是 FMU 内部状态，不再需要把 `Twat_C` 回灌为热泵进水输入 `T_wat_C`。
-> 初始水温通过 FMU 的 `Twat_init_C` 输入设定：Python 在 `enterInitializationMode()` 之前写入，
-> 与目标温度一样在 `config/simulation_config.yaml` 中配置（见第 5 节）。
+调度器只认 Block 协议（`initialize / set_inputs / do_step / get_outputs`），
+不关心节点背后是 Python 类还是 FMU。所以"把算法换成 FMU"只是
+`type: python` → `type: fmu`，调度层零改动。
 
 ---
 
-## 2. 联合模型 FMU 的变量接口
-
-经过对 `FMU_HP_Tank_RLF.fmu` 的 `modelDescription.xml` 进行严格解析，接口变量如下：
-
-| 变量名 | 因果关系 (Causality) | 物理含义 | 单位 | 默认初值 |
-| :--- | :--- | :--- | :--- | :--- |
-| `Tamb_db_C` | Input | 环境干球温度（热泵与泳池散热共用） | ℃ | 25.0 |
-| `RH_pct` | Input | 环境相对湿度（范围 0~100） | % | 70.0 |
-| `freq_Hz` | Input | 压缩机运行频率（来自 Python 控制算法） | Hz | 58.0 |
-| `UA_in` | Input | 整机换热系数 UA（恒定输入） | W/K | 20.0 |
-| `Twat_init_C` | Input | 初始水温（Python 在初始化前写入，见配置项） | ℃ | 25.0 |
-| `Twat_C` | Output | 泳池当前水温反馈 | ℃ | - |
-| `Q_HP_W` | Output | 热泵产生的制热量 | W | - |
-| `Power_HP_W` | Output | 压缩机输入功率 | W | - |
-
-> 注意：表中"默认初值"是 FMU `modelDescription.xml` 中声明的 `start` 值，实际运行时由配置决定
-> （`UA_in`、`Twat_init_C` 取第 5 节 YAML 中的值）。
->
-> **单位（2026-11-10 FMU 更新后）**：`Tamb_db_C`、`Twat_init_C`、`Twat_C` 已改为声明
-> `unit="degC"`（`<Unit name="degC"><BaseUnit K="1" offset="273.15"/></Unit>`），
-> `UA_in` 单位与 description 均为 `W/K`，`RH_pct` 的 description 标注 `0-100`。
-> 旧版 FMU 曾把这三个变量标注为 `K`（与 ℃ 的实际语义不符），现已修正。
-> 该改动只影响元数据：`fmpy` 仅在 `displayUnit` 换算时使用 `offset`，
-> 写读变量本身不做偏移；已实测新旧 FMU 在 168 组工况（频率 × 环温 × 湿度）下输出完全一致。
->
-> **接口改名（2026-11-10 第二次更新）**：输入变量 `h_conv_in` 更名为 `UA_in`
-> （整机换热系数，单位 `W/K`、初值 `20.0`、description `W/K` 均未变），
-> 其余 7 个变量的名称/因果/类型/单位/初值完全不变。
-> 代码侧对应改为 `FMU_IN_UA = "UA_in"`、`CoSimulator(ua_in=...)`、`models.fmu.UA_in`。
-
----
-
-## 3. 工程目录结构
+## 2. 目录结构
 
 ```
-pyMILtool/
-├── FMU_HP_Tank_RLF.fmu            # 热泵 + 泳池联合模型 FMU (Dymola 生成)
-├── dsfinal.txt                    # 该 FMU 的 Dymola 最终状态文件（模型变量/初值参照）
-├── config/
-│   └── simulation_config.yaml     # 全部仿真参数（时间段、步长、FMU、工况、控制、输出）
-├── data/
-│   └── weather_sample.csv         # 24小时动态昼夜温差气象工况数据
+pymil_blocks/
+├── main.py                       # 入口：读 YAML -> 建图 -> 仿真 -> 输出
+├── config/simulation_config.yaml # 全项目唯一参数来源
 ├── core/
-│   ├── __init__.py
-│   ├── fmu_adapter.py             # FMI 2.0 Co-Simulation 底层调度与生命周期管理
-│   ├── weather_provider.py        # 工况时序读取与连续时间线性插值提供器
-│   ├── controller.py              # 控制算法抽象基类与热泵泳池变频控制模板
-│   └── co_simulator.py            # 环境-控制-联合 FMU 闭环仿真引擎
-├── visualization/
-│   ├── __init__.py
-│   └── visualizer.py              # 仿真时序曲线绘制与综合性能指标评估
-├── results/                       # 仿真时序 CSV 数据与高清曲线图输出目录
-├── main.py                        # 唯一执行入口 (仅从 YAML 读取配置)
-├── requirements.txt               # 项目依赖清单 (fmpy, pandas, numpy, matplotlib, pyyaml)
-└── README.md                      # 工程设计文档与接入指南
+│   ├── config.py                 # YAML 加载、必填校验、相对路径解析
+│   ├── expr.py                   # 安全算式求值（列定义、YAML 算式）
+│   ├── signals.py                # 信号文法 time / const / weather / block.port
+│   ├── scheduler.py              # 建图 -> 校验 -> 调度 -> 结果表
+│   ├── fmu_adapter.py            # FMI 2.0 CS 底层封装（fmpy）
+│   ├── weather_provider.py       # CSV 插值 / 常数工况源
+│   └── blocks/
+│       ├── base.py               # Block 协议
+│       ├── fmu_block.py          # FMU 节点
+│       └── python_block.py       # Python 算法节点（签名自适应）
+├── algorithms/
+│   ├── base.py                   # BaseController（可选）
+│   ├── heatpump_pid.py           # 变频恒温 PID 算法模板
+│   └── example_ratio.py          # 同事风格算法示例（字典签名 + 返回 dict）
+├── visualization/visualizer.py   # 曲线与指标
+├── tests/smoke_test.py           # 框架自检（7 项，含可重复性与校验）
+├── data/weather_sample.csv
+└── results/                      # 输出目录
 ```
+
+物理模型 FMU 直接引用上级目录的 `../FMU_HP_Tank_RLF.fmu`（不复制二进制）。
+配置里的相对路径一律相对**工程根目录**解析，与启动目录无关。
 
 ---
 
-## 4. 如何接入您自己编写的控制算法？
+## 3. 快速开始
 
-在 [core/controller.py](core/controller.py) 中，系统定义了标准的抽象基类 `BaseController`：
+```bash
+cd pymil_blocks
+pip install -r requirements.txt
+python main.py                # 5 天闭环仿真，输出 results/*.csv 与 *.png
+python tests/smoke_test.py    # 框架自检
+```
+
+> 注：Dymola 生成的 FMU 每次运行会在**当前目录**写入 `dsfinal.txt`（模型的最终状态文件），
+> 属于运行副产物，已加入 `.gitignore`；工程根目录那份才是参考资料。
+
+---
+
+## 4. 配置说明
+
+顶层只有五块：`simulation` / `weather` / `blocks` / `execution_order` / `columns`（+`output`）。
+
+### 4.1 Block 节点
+
+| 字段 | 适用 | 说明 |
+| :--- | :--- | :--- |
+| `type` | 全部 | `fmu` 或 `python` |
+| `sample_time` | 全部 | 采样周期，必须是 `simulation.step_size` 的整数倍，否则自动对齐并打印 `[警告]` |
+| `inputs` | 全部 | 端口名 -> 信号（见 4.3） |
+| `outputs` | 全部 | `[端口]` 或 `{端口: 后端名字}`；端口名可被其它节点和结果列引用 |
+| `path` / `init` | fmu | `.fmu` 文件；`init` 在 `enterInitializationMode()` **之前**写入（初值/参数） |
+| `instance_name` | fmu | FMU 实例名，默认取节点名 |
+| `module` / `class` / `params` | python | 算法类位置与构造参数（按 `__init__` 形参校验） |
+| `state` | python | 只读状态映射 `{别名: 属性名}`，供结果列引用 |
+| `initial_outputs` | python | 首次计算前的输出初值：数值或 `"state:<属性名>"` |
+
+### 4.2 因果顺序
+
+`execution_order` 必须列出所有节点且不重复。同一节拍内按此顺序推进；
+**引用排在自己后面的节点，等于使用该节点的上一周期值（零阶保持）**，
+启动时会打印 `[信息] ... 为后置引用`。这是控制闭环的天然因果，不做代数环求解。
+
+### 4.3 信号文法
+
+| 写法 | 含义 |
+| :--- | :--- |
+| `time` | 当前仿真时间 |
+| `const:200.0` | 常量（引擎只在数值变化时写入 FMU） |
+| `weather.RH` | 工况源的键 |
+| `plant.Twat_C` | 其它节点的输出端口或 `state` 别名 |
+| `{src: weather.RH, scale: 1.0, offset: 0.0}` | 带单位换算：`value * scale + offset`（RH 0~100 与 0~1、℃ 与 K 在此统一） |
+
+### 4.4 结果列 `columns`
+
+按声明顺序输出。值可以是信号，也可以是算式：
+可引用前面已算出的列和 `time`，可用 `safe_div(a, b)`（除零返回 0.0）、`min/max/abs/round`。
+
+```yaml
+columns:
+  time_s: time
+  Twat_C: plant.Twat_C
+  target_temp_C: algo.target_temp
+  temp_error_C: "target_temp_C-Twat_C"
+  COP: "safe_div(Q_HP_W, Power_HP_W)"
+```
+
+因此可视化只依赖列名，算法额外输出可加 `algo_xxx` 列而不影响原有图。
+
+---
+
+## 5. 接入同事的算法（最常见场景）
+
+只做两步：把 `.py` 放到 `algorithms/`，在 YAML 里把 `blocks.algo` 指过去。
+
+### 5.1 支持的四种 `step()` 写法
 
 ```python
-from core.controller import BaseController
-
-class MyCustomController(BaseController):
-    """
-    用户自定义控制算法接入示例
-    """
-    def __init__(self, target_temp: float, freq_init: float, **kwargs):
-        # main.py 会额外传入 freq_min / freq_max / deadband / kp / ki / kd 等关键字参数，
-        # 未用到的可以直接忽略
-        self.target_temp = target_temp
-        self.current_freq = freq_init   # 引擎会读取它作为初始频率
-        # 初始化您的算法参数与内部状态
-
-    def step(self, t: float, Tamb_db: float, RH: float, Twat_in: float) -> float:
-        """
-        :param t: 当前仿真时间戳 (秒)
-        :param Tamb_db: 环境干球温度 (℃)
-        :param RH: 环境相对湿度 (%, 0~100)
-        :param Twat_in: 泳池当前水温 / 冷凝器进水温度 (℃)
-        :return: 压缩机目标运行频率 freq_Hz (Hz)
-        """
-        # ================= 在此处放入您的算法逻辑 =================
-        temp_diff = self.target_temp - Twat_in
-        
-        # 示例：根据温差调节频率
-        if temp_diff > 2.0:
-            freq = 80.0
-        elif temp_diff > 0.5:
-            freq = 60.0
-        elif temp_diff > -0.2:
-            freq = 40.0
-        else:
-            freq = 20.0  # 或停机 0.0
-
-        self.current_freq = freq
-        return freq
+def step(self, t, Tamb_db, RH, Twat_in) -> float   # 关键字形参（本项目 PID 用的是这种）
+def step(self, t, **inputs) -> dict                # 推荐：输入名与 YAML 端口名一致
+def step(self, t, inputs) -> dict                  # 形参名为 inputs/signals/u 等
+def step(self, inputs) -> dict                     # 不关心时间
 ```
 
-自定义控制器必须提供两个属性（引擎不提供默认值，缺失会直接报错）：
-`target_temp`（目标水温，用于记录与误差计算）和 `current_freq`（当前频率，`reset()` 后等于初始频率）。
+返回值可以是 `dict`（键名通过 `outputs` 映射）或单个数值（只有一个输出端口时）。
+形参与 YAML 声明不一致时会在**初始化阶段**直接报错，并列出实际形参名。
 
-### 两种使用方式：
-1. **直接替换法**：直接修改 [core/controller.py](core/controller.py) 中 `HeatPumpPoolController.step` 内部的逻辑代码。
-2. **传参使用法**：在 [main.py](main.py) 中改用您的控制器实例，即 `CoSimulator(..., controller=MyCustomController(...))`。`main.py` 目前按 YAML 的 `controller:` 段以关键字参数构造控制器（`target_temp`、`freq_min`、`freq_max`、`freq_init`、`deadband`、`kp`、`ki`、`kd`、`max_ramp_rate`、`integral_min`、`integral_max`），请保证您的实现接受同名参数。
+### 5.2 示例：字典风格、无 `target_temp`、返回 dict
+
+`algorithms/example_ratio.py` 就是这种写法，配置只需：
+
+```yaml
+  algo:
+    type: python
+    module: algorithms.example_ratio
+    class: RatioController
+    sample_time: 10.0
+    params: {setpoint: 28.0, gain: 12.0, freq_bias: 40.0, freq_min: 20.0, freq_max: 90.0}
+    inputs: {Twat: plant.Twat_C, Tamb: weather.Tamb_db_C}
+    outputs: {freq_Hz: freq}                    # 端口名: 返回字典的键
+    state: {setpoint: setpoint}                 # 结果列可写 algo.setpoint
+    initial_outputs: {freq_Hz: "state:current_freq"}
+```
+
+### 5.3 三个容易踩的坑（框架已处理/已提示）
+
+1. **首步前的输出**：`plant` 在首步就要 `algo.freq_Hz`，而算法还没算过。
+   用 `initial_outputs` 指定初值（如 `state:current_freq`，即 `reset()` 后的初始频率）。
+   忘了写会得到明确报错，而不是拿到 0 频率。
+2. **`params` 拼写**：会按算法 `__init__` 的形参名校验，多写/漏写必填项都会在启动时报错。
+3. **状态别名**：引擎不再强制算法叫 `target_temp` / `current_freq`，
+   用 `state` 映射即可，结果列写 `algo.<别名>`。
+
+### 5.4 想直接用 FMU 承载算法？
+
+```yaml
+  algo:
+    type: fmu
+    path: "../ControlAlgo.fmu"
+    sample_time: 10.0
+    inputs: {Twat_in: plant.Twat_C, Tamb_db_C: weather.Tamb_db_C}
+    outputs: [freq_Hz]
+```
+
+端口存在性、可写性（input/output 因果）在初始化前校验，
+报错会直接列出 FMU 的实际变量清单。
+
+### 5.5 多算法对比
+
+同一张图里放两个算法 + 两个被控对象，各自闭环，结果列分别取 `algo_a.freq_Hz`、`algo_b.freq_Hz` 即可。调度器天然支持，无需改代码。
 
 ---
 
-## 5. 快速启动与仿真
+## 6. 调度语义（与旧引擎等价）
 
-所有仿真参数（仿真时长、步长、控制周期、目标水温、初始水温、FMU 路径与换热系数等）**只**在
-[config/simulation_config.yaml](config/simulation_config.yaml) 中配置，项目只有一个入口，且不提供任何命令行参数：
-
-```powershell
-python main.py
-```
-
-> YAML 是唯一的参数来源：代码中不重复定义任何默认值，缺少配置项时启动会立即报错并指出缺失的路径。
-
-常用配置项：
-
-| 配置项 | 含义 |
+| 语义 | 实现 |
 | :--- | :--- |
-| `simulation.start_time` / `stop_time` / `step_size` / `control_period` | 仿真起始/结束时间、步长、控制周期（支持算式，如 `5.0*24.0*3600.0`） |
-| `models.fmu.path` | 联合模型 FMU 路径 |
-| `models.fmu.UA_in` | 整机换热系数 UA (W/K) |
-| `models.fmu.Twat_init_C` | 初始水温 (℃) |
-| `weather.source_type` / `csv_file` / `constant_condition` | 环境工况来源；`constant_condition` 仅在 `source_type: "constant"` 时使用 |
-| `controller.*` | 目标水温、频率上下限、死区、PID 参数等 |
-| `output.output_dir` / `save_csv` / `save_plot` | 结果输出目录与保存开关 |
-
-> 初始水温 `Twat_init_C` 在 `enterInitializationMode()` 之前写入 FMU；实测在初始化模式内写入会被忽略。
-> 若想沿用 FMU 自带的 `start` 值（当前 25℃），可在 Python 代码中向 `CoSimulator` 传 `initial_water_temp=None`。
+| 最小时节拍 | `simulation.step_size`，最后一步自动收缩，恰好停在 `stop_time` |
+| 采样周期 | 每个 Block 的 `sample_time`，非整数倍自动向上对齐并提示 |
+| 推进顺序 | `execution_order`，按步数到期执行，未到期节点保持输出（零阶保持） |
+| 首行采样 | 初始化后**先写入首周期输入再采样**，与旧引擎一致（制热量/功率依赖已写入的输入） |
+| 记录时刻 | 时钟推进后记录，行内气象值取本节拍开始时刻的工况 |
+| 资源释放 | 逆序 `terminate()`，FMU 解压临时目录逐个清理 |
 
 ---
 
-## 6. 仿真输出与分析
+## 7. 校验与报错
 
-仿真完成后，系统会输出时序数据、曲线图两类文件到 [results/](results/) 目录，并在控制台打印评估报告：
-1. **时序数据报表** [results/simulation_results.csv](results/simulation_results.csv)：
-   - `time_s`, `time_h`：仿真时间戳
-   - `Tamb_db_C`：环境干球温度 (℃)
-   - `RH`：环境相对湿度 (%, 0~100)
-   - `Twat_C`：泳池实际水温响应 (℃)
-   - `target_temp_C`：目标水温设定
-   - `temp_error_C`：水温跟踪误差
-   - `freq_Hz`：压缩机输出频率
-   - `Q_HP_W`, `Q_HP_kW`：热泵瞬时输出制热能力
-   - `Power_HP_W`, `Power_HP_kW`：压缩机瞬时输入功率
-   - `COP`：瞬时能效比（`Q_HP_W / Power_HP_W`）
-   > 新 FMU 不再单独接收泳池环境温度，原 `Tamb_pool_C` 记录列已移除。
-2. **多物理量联合仿真曲线图** [results/simulation_plot.png](results/simulation_plot.png)：
-   - 包含水温跟踪效果、气象动态、压缩机变频曲线、制热量曲线、压缩机功率/COP 以及控制误差。
-3. **控制台量化评估指标**：
-   - 初始水温、终态水温、最终稳态误差、平均/最高制热量、平均/最高输入功率、运行平均/整体 COP、压缩机变频统计等。
+启动阶段即失败，不留到循环里：
+
+- `execution_order` 重复 / 引用未定义节点 / 漏排节点
+- 端口引用未声明（报错列出该节点可用端口）
+- FMU 变量名写错（报错列出 FMU 全部变量）、把 output 当 input 写
+- `params` 与构造形参不匹配、`state` 属性不存在、`initial_outputs` 端口不存在
+- 结果列引用不存在的 Block/端口；算式中出现未知列名（列出可用列）
+- `step_size <= 0`、`stop_time <= start_time`
+
+---
+
+## 8. 一致性验证
+
+改造前后用同一时程（24 h，17281 个数据点）逐列对比：
+
+```
+逐列最大绝对偏差: time_s/time_h/Tamb_db_C/RH/Twat_C/target_temp_C/
+                 temp_error_C/freq_Hz/Q_HP_W/Q_HP_kW/Power_HP_W/
+                 Power_HP_kW/COP 均为 0.0
+[PASS] 13 列全部逐位一致 (|diff| <= 1e-9)
+```
+
+`tests/smoke_test.py` 另覆盖：可重复性（同配置两次运行完全相同）、采样周期自动对齐、
+未知端口/错误 FMU 变量报错、字典风格算法接入、常数工况源、单位换算 `scale/offset`、
+`state` 别名写错时报错（共 9 项）。
+
+### 8.1 FMU 版本更新后的复验（2026-11-10）
+
+FMU 由 `FMU_HP_Tank_RLF.fmu` 更新（guid `368006b8…` → `ca2c7179…`）。接口名与因果未变，
+**配置无需任何改动**；`init`/`inputs`/`outputs` 声明的端口全部命中。
+
+| 复核项 | 结果 |
+| :--- | :--- |
+| 变量名 / 因果 / 类型 | 完全一致（5 input + 3 output + 4 local） |
+| 单位声明 | `Tamb_db_C`、`Twat_init_C`、`Twat_C` 由 `K` 改为 `degC`；`UA_in`（原名 `h_conv_in`）description 由 `W/m2K` 改为 `W/K`；`RH_pct` 标注 `0-100` |
+| 单位改动是否影响数值 | 否。fmpy 只在 `displayUnit` 换算时使用 `offset`（`if unit in display_units`），写读变量不做偏移 |
+| 168 组工况扫频（7 频率 × 6 环温 × 4 湿度） | `Twat_C`/`Q_HP_W`/`Power_HP_W` 相对偏差全为 **0.000e+00** |
+| 5 天闭环：旧工程 vs 新工程（同一新 FMU） | 13 列逐位一致 |
+| 5 天闭环：新工程 新 FMU vs 旧 FMU | 13 列逐位一致 |
+| 末态水温 | 三者均为 27.819668 ℃ |
+
+结论：本次 FMU 更新为元数据修正 + 重新编译，物理行为未变，可平滑替换。
+
+### 8.2 输入接口改名（2026-11-10 第二次更新）
+
+FMU guid `ca2c7179…` → `05b11677…`，**唯一变化**是输入变量 `h_conv_in` 更名为 `UA_in`
+（整机换热系数；单位 `W/K`、初值 `20.0`、description `W/K` 均未变），
+其余 7 个变量的名称/因果/类型/单位/初值完全一致。
+
+改动范围：
+
+| 位置 | 改动 |
+| :--- | :--- |
+| `config/simulation_config.yaml` `blocks.plant.inputs` | `h_conv_in: const:200.0` → `UA_in: const:200.0` |
+| 引擎代码 | **无需改动**（FMU 变量名只在 YAML 出现一次，旧工程那种写死常量的问题已不存在） |
+| 参数值校验 | 仍为 200.0 W/K，未做数值调整 |
+
+也就是说：在旧工程里这次改名要动 `FMU_IN_*` 常量、构造函数形参、`main.py`、YAML 共 4 处；
+在本工程只需改 YAML 的 1 行。
+
+---
+
+## 9. 后续扩展路线
+
+1. **进程外算法**：新增 `ProcessBlock`（stdin/stdout NDJSON 或本地 HTTP），
+   复用 `PythonBlock` 的签名适配思路即可，解决同事算法的依赖冲突与崩溃隔离。
+2. **算法并行**：多算法对比时各 Block 独立，可按需改为多进程推进。
+3. **更多信号源**：在 `weather_provider` 之外增加"阶跃/文件回放"等源，只需实现 `get_weather(t)`。
