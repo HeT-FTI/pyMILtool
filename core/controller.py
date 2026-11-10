@@ -6,15 +6,21 @@ from typing import Dict, Any
 
 
 class BaseController(ABC):
-    """控制器抽象基类，所有控制算法均建议继承此类以保证接口兼容"""
+    """
+    控制器抽象基类，所有控制算法均建议继承此类以保证接口兼容
+
+    除 step() / reset() 外，联合仿真引擎还需要读取以下实例属性（不提供默认值）：
+      - target_temp   目标水温设定值 (℃)，用于结果记录与跟踪误差
+      - current_freq  当前压缩机频率 (Hz)，reset() 后应等于初始频率
+    """
 
     @abstractmethod
     def step(self, t: float, Tamb_db: float, RH: float, Twat_in: float) -> float:
         """
         单步控制计算接口
         :param t: 当前仿真时间 (s)
-        :param Tamb_db: 蒸发器侧环境干球温度 (℃)
-        :param RH: 蒸发器侧环境相对湿度 (%, 范围 0~100)
+        :param Tamb_db: 环境干球温度 (℃)
+        :param RH: 环境相对湿度 (%, 范围 0~100)
         :param Twat_in: 冷凝器侧进水温度（即泳池循环水温）(℃)
         :return: 压缩机目标运行频率 (Hz)
         """
@@ -35,7 +41,7 @@ class HeatPumpPoolController(BaseController):
 
     【用户算法接入】：
     如果您已有自己编写的算法，可以直接在此类的 step 方法中替换为您自己的计算逻辑，
-    或者新写一个类继承 BaseController，并在配置文件中指定即可！
+    或者新写一个类继承 BaseController，并在 main.py 中替换控制器实例。
     """
 
     def __init__(

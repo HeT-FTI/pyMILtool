@@ -1,5 +1,7 @@
 """
-环境气象工况提供器模块：负责蒸发器侧干球温度、相对湿度 RH (0~100) 及泳池环境温度的时序供给与插值
+环境气象工况提供器模块：负责环境干球温度、相对湿度 RH (0~100) 及泳池环境温度的时序供给与插值
+
+注：联合模型 FMU 只使用 Tamb_db_C 与 RH，Tamb_pool_C 由提供器返回但仿真引擎已不再读取。
 """
 import os
 from typing import Dict
@@ -67,10 +69,7 @@ class WeatherProvider:
 class ConstantWeatherProvider:
     """常数/稳态环境工况提供器"""
 
-    def __init__(self, tamb_db: float = 25.0, rh: float = 70.0, tamb_pool: float = 25.0, **kwargs):
-        # 兼容旧参数 tamb_wb 传入
-        if "tamb_wb" in kwargs and "rh" not in kwargs:
-            rh = kwargs["tamb_wb"]
+    def __init__(self, tamb_db: float = 25.0, rh: float = 70.0, tamb_pool: float = 25.0):
         self.condition = {
             "Tamb_db_C": float(tamb_db),
             "RH": float(np.clip(rh, 0.0, 100.0)),

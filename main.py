@@ -1,22 +1,14 @@
 """
-热泵泳池机控制算法 + 双 FMU 联合仿真虚拟实验室主入口程序
+热泵泳池机控制算法 + 联合模型 FMU 联合仿真虚拟实验室主入口程序
 
 参数说明：
-所有参数只需在simulation_config.yaml中配置即可,main.py中的数值为yaml中缺省时的保底默认值。
-dict.get(key, default) 的语义是：键存在就返回键的值，键不存在才返回 default。
-以freq_min=ctrl_cfg.get("freq_min", 20.0)为例，
-既然 YAML 里写了 freq_min: 20.0，那个 20.0 兜底值永远被忽略。
-
-另外，config, stop_time, step-size, target_temp四个参数支持在命令行中修改，
-对这四个参数，命令行中输入的数值具有最高优先级。对应代码在parser.add_argument中。
+所有仿真参数只在 config/simulation_config.yaml 中配置，本程序不提供任何命令行参数。
+参数只在该 YAML 中定义一次；若缺少某项，启动时立即报错并指出缺失的配置路径。
 """
 import os
-import re
 import ast
 import operator
-import argparse
 import yaml
-import pandas as pd
 
 from core.weather_provider import WeatherProvider, ConstantWeatherProvider
 from core.controller import HeatPumpPoolController
@@ -80,7 +72,13 @@ def _resolve_expressions(obj):
     return obj
 
 
-def load_config(config_path: str = "config/simulation_config.yaml") -> dict:
+# ---------------------------------------------------------------------------
+# 唯一配置入口：所有仿真参数只从该 YAML 文件读取，不提供命令行参数
+# ---------------------------------------------------------------------------
+DEFAULT_CONFIG_PATH = "config/simulation_config.yaml"
+
+
+def load_config(config_path: str = DEFAULT_CONFIG_PATH) -> dict:
     """读取 YAML 配置文件，并支持数值字段填写算式（如 5.0*24*3600）"""
     if not os.path.exists(config_path):
         raise FileNotFoundError(f"未找到配置文件: {config_path}")
@@ -89,91 +87,88 @@ def load_config(config_path: str = "config/simulation_config.yaml") -> dict:
     return _resolve_expressions(cfg)
 
 
+def _require(cfg: dict, path: str):
+    """
+    按 'a.b.c' 路径读取必填配置项。
+
+    YAML 是全项目唯一的参数来源，这里不再提供任何代码内默认值，
+    避免同一参数在 YAML、main.py、类构造函数三处重复定义且互相不一致。
+    """
+    node = cfg
+    for part in path.split("."):
+        if not isinstance(node, dict) or part not in node:
+            raise KeyError(f"配置项缺失: {path}（请检查 {DEFAULT_CONFIG_PATH}）")
+        node = node[part]
+    return node
+
+
 def main():
-    parser = argparse.ArgumentParser(description="热泵泳池机联合仿真虚拟实验室")
-    parser.add_argument("--config", type=str, default="config/simulation_config.yaml", help="配置文件路径")
-    parser.add_argument("--stop_time", type=float, default=None, help="覆盖仿真终止时间 (s)")
-    parser.add_argument("--step_size", type=float, default=None, help="覆盖仿真步长 (s)")
-    parser.add_argument("--target_temp", type=float, default=None, help="覆盖目标设定水温 (℃)")
-    args = parser.parse_args()
+    # 1. 加载配置（唯一配置入口）
+    cfg = load_config()
 
-    # 1. 加载配置
-    cfg = load_config(args.config)
-    sim_cfg = cfg.get("simulation", {})
-    ctrl_cfg = cfg.get("controller", {})
-    weather_cfg = cfg.get("weather", {})
-    models_cfg = cfg.get("models", {})
-    output_cfg = cfg.get("output", {})
+    start_time = _require(cfg, "simulation.start_time")
+    stop_time = _require(cfg, "simulation.stop_time")
+    step_size = _require(cfg, "simulation.step_size")
+    control_period = _require(cfg, "simulation.control_period")
 
-    # 覆盖命令行指定参数
-    stop_time = args.stop_time if args.stop_time is not None else sim_cfg.get("stop_time", 7200.0)
-    step_size = args.step_size if args.step_size is not None else sim_cfg.get("step_size", 1.0)
-    control_period = sim_cfg.get("control_period", 1.0)
-    start_time = sim_cfg.get("start_time", 0.0)
-
-    target_temp = args.target_temp if args.target_temp is not None else ctrl_cfg.get("target_temp", 28.0)
+    target_temp = _require(cfg, "controller.target_temp")
 
     # 2. 初始化环境工况提供器
-    if weather_cfg.get("source_type", "csv") == "csv":
-        csv_path = weather_cfg.get("csv_file", "data/weather_sample.csv")
-        weather_provider = WeatherProvider(csv_path)
+    if _require(cfg, "weather.source_type") == "csv":
+        weather_provider = WeatherProvider(_require(cfg, "weather.csv_file"))
     else:
-        c_cond = weather_cfg.get("constant_condition", {})
         weather_provider = ConstantWeatherProvider(
-            tamb_db=c_cond.get("Tamb_db_C", 25.0),
-            rh=c_cond.get("RH", 70.0),
-            tamb_pool=c_cond.get("Tamb_pool_C", 25.0)
+            tamb_db=_require(cfg, "weather.constant_condition.Tamb_db_C"),
+            rh=_require(cfg, "weather.constant_condition.RH"),
+            tamb_pool=_require(cfg, "weather.constant_condition.Tamb_pool_C")
         )
 
     # 3. 初始化控制算法
-    pid_cfg = ctrl_cfg.get("pid", {})
     controller = HeatPumpPoolController(
         target_temp=target_temp,
-        freq_min=ctrl_cfg.get("freq_min", 20.0),
-        freq_max=ctrl_cfg.get("freq_max", 90.0),
-        freq_init=ctrl_cfg.get("freq_init", 50.0),
-        deadband=ctrl_cfg.get("deadband", 0.3),
-        kp=pid_cfg.get("kp", 10.0),
-        ki=pid_cfg.get("ki", 0.05),
-        kd=pid_cfg.get("kd", 2.0),
-        max_ramp_rate=ctrl_cfg.get("max_ramp_rate", 1.0),
-        integral_min=pid_cfg.get("integral_min", -20.0),
-        integral_max=pid_cfg.get("integral_max", 30.0)
+        freq_min=_require(cfg, "controller.freq_min"),
+        freq_max=_require(cfg, "controller.freq_max"),
+        freq_init=_require(cfg, "controller.freq_init"),
+        deadband=_require(cfg, "controller.deadband"),
+        kp=_require(cfg, "controller.pid.kp"),
+        ki=_require(cfg, "controller.pid.ki"),
+        kd=_require(cfg, "controller.pid.kd"),
+        max_ramp_rate=_require(cfg, "controller.max_ramp_rate"),
+        integral_min=_require(cfg, "controller.pid.integral_min"),
+        integral_max=_require(cfg, "controller.pid.integral_max")
     )
 
     # 4. 初始化联合仿真引擎
-    hp_fmu_path = models_cfg.get("hp_fmu", {}).get("path", "FMU_HP_fit_byAI.fmu")
-    tank_fmu_path = models_cfg.get("tank_fmu", {}).get("path", "FMU_Tank_Qhp.fmu")
-    h_conv = models_cfg.get("tank_fmu", {}).get("inputs", {}).get("h_conv_in", 200.0)
+    fmu_path = _require(cfg, "models.fmu.path")
 
-    print(f">>> 使用的热泵 FMU 路径: {hp_fmu_path}")
+    print(f">>> 使用的联合模型 FMU 路径: {fmu_path}")
     simulator = CoSimulator(
-        hp_fmu_path=hp_fmu_path,
-        tank_fmu_path=tank_fmu_path,
+        fmu_path=fmu_path,
         controller=controller,
         weather_provider=weather_provider,
         start_time=start_time,
         stop_time=stop_time,
         step_size=step_size,
         control_period=control_period,
-        h_conv_in=h_conv
+        h_conv_in=_require(cfg, "models.fmu.h_conv_in"),
+        initial_water_temp=_require(cfg, "models.fmu.Twat_init_C")
     )
 
     # 5. 执行联合仿真
     df_results = simulator.run()
 
     # 6. 保存与可视化
-    output_dir = output_cfg.get("output_dir", "results")
+    output_dir = _require(cfg, "output.output_dir")
     os.makedirs(output_dir, exist_ok=True)
 
-    if output_cfg.get("save_csv", True):
+    if _require(cfg, "output.save_csv"):
         csv_file = os.path.join(output_dir, "simulation_results.csv")
         df_results.to_csv(csv_file, index=False)
         print(f">>> 仿真详细时序数据已保存至: {csv_file}")
 
     visualizer = Visualizer(output_dir=output_dir)
 
-    if output_cfg.get("save_plot", True):
+    if _require(cfg, "output.save_plot"):
         visualizer.plot_results(df_results, filename="simulation_plot.png")
 
     # 7. 打印统计报告

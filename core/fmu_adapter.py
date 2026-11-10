@@ -48,9 +48,16 @@ class FMUAdapter:
             self.var_name_to_causality[var.name] = var.causality
 
     def initialize(self, start_time: float = 0.0, stop_time: Optional[float] = None,
-                   tolerance: Optional[float] = None):
+                   tolerance: Optional[float] = None,
+                   initial_values: Optional[Dict[str, float]] = None):
         """
         实例化 FMU 并完成初始化握手
+        :param start_time: 仿真起始时间 (s)
+        :param stop_time: 仿真终止时间 (s)
+        :param tolerance: 相对求解容差，None 表示沿用 FMU 默认
+        :param initial_values: 需在初始化前写入的初值 (如 Twat_init_C)。
+                               FMI 2.0 中只有在 enterInitializationMode() 之前写入的值
+                               才会被模型当作初始状态，初始化模式内写入会被忽略。
         """
         if self.fmu_slave is not None:
             self.terminate()
@@ -75,19 +82,17 @@ class FMUAdapter:
             tolerance=tolerance
         )
 
+        # 初始化前写入初值，使模型以这些值作为初始状态
+        if initial_values:
+            self._write_real(initial_values)
+
         # 进入与退出初始化模式
         self.fmu_slave.enterInitializationMode()
         self.fmu_slave.exitInitializationMode()
         self.is_initialized = True
 
-    def set_real(self, values: Dict[str, float]):
-        """
-        设置连续实数输入变量
-        :param values: 字典格式 {变量名: 浮点数值}
-        """
-        if not self.is_initialized:
-            raise RuntimeError(f"FMU 实例 [{self.instance_name}] 尚未初始化，无法写入变量")
-
+    def _write_real(self, values: Dict[str, float]):
+        """写入实数变量（不做初始化状态检查，供初始化阶段与 set_real 共用）"""
         vrs = []
         vals = []
         for name, val in values.items():
@@ -98,6 +103,16 @@ class FMUAdapter:
 
         if vrs:
             self.fmu_slave.setReal(vrs, vals)
+
+    def set_real(self, values: Dict[str, float]):
+        """
+        设置连续实数输入变量
+        :param values: 字典格式 {变量名: 浮点数值}
+        """
+        if not self.is_initialized:
+            raise RuntimeError(f"FMU 实例 [{self.instance_name}] 尚未初始化，无法写入变量")
+
+        self._write_real(values)
 
     def get_real(self, names: Union[str, List[str]]) -> Union[float, Dict[str, float]]:
         """

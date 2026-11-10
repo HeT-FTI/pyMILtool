@@ -102,7 +102,7 @@ int settings(13,1)
 
 
 #    Names of initial variables
-char initialName(89,35)
+char initialName(105,48)
 system.p_ambient
 system.T_ambient
 system.g
@@ -120,80 +120,96 @@ system.m_flow_nominal
 system.eps_m_flow
 system.dp_small
 system.m_flow_small
-tank.level
-tank.der(level)
-tank.V
-tank.der(V)
-tank.height
-tank.crossArea
-tank.p_ambient
-tank.T_ambient
-tank.level_start
-tank.energyDynamics
-tank.massDynamics
-tank.substanceDynamics
-tank.traceDynamics
-tank.p_start
-tank.use_T_start
-tank.T_start
-tank.h_start
-tank.X_start[1]
-tank.medium.p
-tank.medium.h
-tank.medium.d
-tank.medium.T
-tank.medium.der(T)
-tank.medium.X[1]
-tank.medium.u
-tank.medium.der(u)
-tank.medium.R_s
-tank.medium.MM
-tank.medium.preferredMediumStates
-tank.medium.standardOrderComponents
-tank.medium.T_degC
-tank.medium.p_bar
-tank.U
-tank.der(U)
-tank.m
-tank.der(m)
-tank.mb_flow
-tank.Hb_flow
-tank.Wb_flow
-tank.initialize_p
-tank.nPorts
-tank.use_portsData
-tank.m_flow_nominal
-tank.m_flow_small
-tank.use_Re
-tank.use_HeatTransfer
-tank.heatTransfer.n
-tank.heatTransfer.surfaceAreas[1]
-tank.heatTransfer.use_k
-tank.heatTransfer.k
-tank.heatTransfer.T_ambient
-tank.Re_turbulent
-tank.fluidLevel_max
-tank.vesselArea
-tank.level_start_eps
-prescribedHeatFlow.T_ref
-prescribedHeatFlow.alpha
-prescribedHeatFlow.port.Q_flow
-convection.Q_flow
-convection.dT
-convection.fluid.T
-Q_hp_W
+fMU_HP_fit_RLF.C_Q[1]
+fMU_HP_fit_RLF.C_Q[2]
+fMU_HP_fit_RLF.C_Q[3]
+fMU_HP_fit_RLF.C_Q[4]
+fMU_HP_fit_RLF.C_P[1]
+fMU_HP_fit_RLF.C_P[2]
+fMU_HP_fit_RLF.C_P[3]
+fMU_HP_fit_RLF.C_P[4]
+fMU_HP_fit_RLF.Tdew
+fMU_HP_fit_RLF.Te
+fMU_HP_fit_RLF.Tc
+fMU_HP_fit_RLF.Power_HP_temp
+fMU_Tank_Qhp.tank.level
+fMU_Tank_Qhp.tank.der(level)
+fMU_Tank_Qhp.tank.V
+fMU_Tank_Qhp.tank.der(V)
+fMU_Tank_Qhp.tank.height
+fMU_Tank_Qhp.tank.crossArea
+fMU_Tank_Qhp.tank.p_ambient
+fMU_Tank_Qhp.tank.T_ambient
+fMU_Tank_Qhp.tank.level_start
+fMU_Tank_Qhp.tank.energyDynamics
+fMU_Tank_Qhp.tank.massDynamics
+fMU_Tank_Qhp.tank.substanceDynamics
+fMU_Tank_Qhp.tank.traceDynamics
+fMU_Tank_Qhp.tank.p_start
+fMU_Tank_Qhp.tank.use_T_start
+fMU_Tank_Qhp.tank.T_start
+fMU_Tank_Qhp.tank.h_start
+fMU_Tank_Qhp.tank.X_start[1]
+fMU_Tank_Qhp.tank.medium.p
+fMU_Tank_Qhp.tank.medium.h
+fMU_Tank_Qhp.tank.medium.d
+fMU_Tank_Qhp.tank.medium.T
+fMU_Tank_Qhp.tank.medium.der(T)
+fMU_Tank_Qhp.tank.medium.X[1]
+fMU_Tank_Qhp.tank.medium.u
+fMU_Tank_Qhp.tank.medium.der(u)
+fMU_Tank_Qhp.tank.medium.R_s
+fMU_Tank_Qhp.tank.medium.MM
+fMU_Tank_Qhp.tank.medium.preferredMediumStates
+fMU_Tank_Qhp.tank.medium.standardOrderComponents
+fMU_Tank_Qhp.tank.medium.T_degC
+fMU_Tank_Qhp.tank.medium.p_bar
+fMU_Tank_Qhp.tank.U
+fMU_Tank_Qhp.tank.der(U)
+fMU_Tank_Qhp.tank.m
+fMU_Tank_Qhp.tank.der(m)
+fMU_Tank_Qhp.tank.mb_flow
+fMU_Tank_Qhp.tank.Hb_flow
+fMU_Tank_Qhp.tank.Wb_flow
+fMU_Tank_Qhp.tank.initialize_p
+fMU_Tank_Qhp.tank.nPorts
+fMU_Tank_Qhp.tank.use_portsData
+fMU_Tank_Qhp.tank.m_flow_nominal
+fMU_Tank_Qhp.tank.m_flow_small
+fMU_Tank_Qhp.tank.use_Re
+fMU_Tank_Qhp.tank.use_HeatTransfer
+fMU_Tank_Qhp.tank.heatTransfer.n
+fMU_Tank_Qhp.tank.heatTransfer.surfaceAreas[1]
+fMU_Tank_Qhp.tank.heatTransfer.use_k
+fMU_Tank_Qhp.tank.heatTransfer.k
+fMU_Tank_Qhp.tank.heatTransfer.T_ambient
+fMU_Tank_Qhp.tank.Re_turbulent
+fMU_Tank_Qhp.tank.fluidLevel_max
+fMU_Tank_Qhp.tank.vesselArea
+fMU_Tank_Qhp.tank.level_start_eps
+fMU_Tank_Qhp.prescribedHeatFlow.T_ref
+fMU_Tank_Qhp.prescribedHeatFlow.alpha
+fMU_Tank_Qhp.prescribedHeatFlow.port.Q_flow
+fMU_Tank_Qhp.convection.Q_flow
+fMU_Tank_Qhp.convection.dT
+fMU_Tank_Qhp.convection.fluid.T
+fMU_Tank_Qhp.add.u1
+fMU_Tank_Qhp.add.k1
+fMU_Tank_Qhp.add.k2
+fMU_Tank_Qhp.const.y
+fMU_Tank_Qhp.add1.u1
+fMU_Tank_Qhp.add1.k1
+fMU_Tank_Qhp.add1.k2
 Tamb_db_C
-Twat_C
-add.u1
-add.k1
-add.k2
-const.y
-add1.u1
-add1.k1
-add1.k2
+RH_pct
+freq_Hz
 h_conv_in
+Twat_init_C
+Twat_C
+Power_HP_W
+Q_HP_W
 
-double initialValue(89,6)
+double initialValue(105,6)
  -1  1.0132500000000000E+05       0                 1.0000000000000000E+100
   1   280   # system.p_ambient
  -1  2.9314999999999998E+02       0                 1.0000000000000000E+100
@@ -228,150 +244,182 @@ double initialValue(89,6)
   1   280   # system.dp_small
  -1  1.0000000000000000E-02       0                 1.0000000000000000E+100
   1   280   # system.m_flow_small
+ -1  1.2012380000000000E+02       0                       0                
+  1   280   # fMU_HP_fit_RLF.C_Q[1]
+ -1  1.8709000000000000E+00       0                       0                
+  1   280   # fMU_HP_fit_RLF.C_Q[2]
+ -1 -7.0779999999999998E-01       0                       0                
+  1   280   # fMU_HP_fit_RLF.C_Q[3]
+ -1  1.1694000000000000E+00       0                       0                
+  1   280   # fMU_HP_fit_RLF.C_Q[4]
+ -1  5.4075499999999999E-01       0                       0                
+  1   280   # fMU_HP_fit_RLF.C_P[1]
+ -1  1.4208449999999999E+00       0                       0                
+  1   280   # fMU_HP_fit_RLF.C_P[2]
+ -1 -1.6662000000000001E-03       0                       0                
+  1   280   # fMU_HP_fit_RLF.C_P[3]
+ -1  1.9530499999999999E-02       0                       0                
+  1   280   # fMU_HP_fit_RLF.C_P[4]
+  0       0                       0                       0                
+  6   256   # fMU_HP_fit_RLF.Tdew
+  0       0                       0                       0                
+  6   256   # fMU_HP_fit_RLF.Te
+  0       0                       0                       0                
+  6   256   # fMU_HP_fit_RLF.Tc
+  0       0                       0                       0                
+  6   256   # fMU_HP_fit_RLF.Power_HP_temp
  -1       0                       0                 1.0000000000000000E+100
-  2   272   # tank.level
+  2   272   # fMU_Tank_Qhp.tank.level
   0       0                       0                       0                
-  3   256   # tank.der(level)
+  3   256   # fMU_Tank_Qhp.tank.der(level)
   0       0                       0                       0                
-  6   256   # tank.V
+  6   256   # fMU_Tank_Qhp.tank.V
   0       0                       0                       0                
-  6   256   # tank.der(V)
+  6   256   # fMU_Tank_Qhp.tank.der(V)
  -1       2                       0                 1.0000000000000000E+100
-  1   280   # tank.height
+  1   280   # fMU_Tank_Qhp.tank.height
  -1      30                       0                       0                
-  1   280   # tank.crossArea
+  1   280   # fMU_Tank_Qhp.tank.crossArea
   0  100000                       0                  1.0000000000000000E+08
-  6   256   # tank.p_ambient
+  6   256   # fMU_Tank_Qhp.tank.p_ambient
  -1  2.9814999999999998E+02       1                   10000                
-  1   280   # tank.T_ambient
+  1   280   # fMU_Tank_Qhp.tank.T_ambient
   0       0                       0                 1.0000000000000000E+100
-  6   256   # tank.level_start
+  6   256   # fMU_Tank_Qhp.tank.level_start
   0       1                       1                       4                
-  6   258   # tank.energyDynamics
+  6   258   # fMU_Tank_Qhp.tank.energyDynamics
   0       1                       1                       4                
-  6   258   # tank.massDynamics
+  6   258   # fMU_Tank_Qhp.tank.massDynamics
   0       1                       1                       4                
-  6   258   # tank.substanceDynamics
+  6   258   # fMU_Tank_Qhp.tank.substanceDynamics
   0       1                       1                       4                
-  6   258   # tank.traceDynamics
+  6   258   # fMU_Tank_Qhp.tank.traceDynamics
   0  100000                       0                  1.0000000000000000E+08
-  6   256   # tank.p_start
+  6   256   # fMU_Tank_Qhp.tank.p_start
   0       1                       0                       0                
-  6   257   # tank.use_T_start
- -1  2.8314999999999998E+02       1                   10000                
-  1   280   # tank.T_start
+  6   257   # fMU_Tank_Qhp.tank.use_T_start
+  0  2.8814999999999998E+02       1                   10000                
+  6   256   # fMU_Tank_Qhp.tank.T_start
   0       0                 -1.0000000000000000E+10  1.0000000000000000E+10
-  6   256   # tank.h_start
+  6   256   # fMU_Tank_Qhp.tank.h_start
  -1       1                       0                       1                
-  1   280   # tank.X_start[1]
+  1   280   # fMU_Tank_Qhp.tank.X_start[1]
   0       0                       0                 1.0000000000000000E+100
-  6   256   # tank.medium.p
+  6   256   # fMU_Tank_Qhp.tank.medium.p
   0       0                       0                       0                
-  6   256   # tank.medium.h
+  6   256   # fMU_Tank_Qhp.tank.medium.h
   0  9.9558600000000001E+02       0                  100000                
-  6   256   # tank.medium.d
+  6   256   # fMU_Tank_Qhp.tank.medium.d
  -1     300                       1                   10000                
-  2   272   # tank.medium.T
+  2   272   # fMU_Tank_Qhp.tank.medium.T
   0       0                       0                       0                
-  3   256   # tank.medium.der(T)
+  3   256   # fMU_Tank_Qhp.tank.medium.der(T)
   0       1                       0                       1                
-  6   256   # tank.medium.X[1]
+  6   256   # fMU_Tank_Qhp.tank.medium.X[1]
   0       0                 -1.0000000000000000E+08  1.0000000000000000E+08
-  6   256   # tank.medium.u
+  6   256   # fMU_Tank_Qhp.tank.medium.u
   0       0                       0                       0                
-  6   256   # tank.medium.der(u)
+  6   256   # fMU_Tank_Qhp.tank.medium.der(u)
   0       0                       0                  1.0000000000000000E+07
-  6   256   # tank.medium.R_s
+  6   256   # fMU_Tank_Qhp.tank.medium.R_s
   0  1.8015268000000001E-02  1.0000000000000000E-03  2.5000000000000000E-01
-  6   256   # tank.medium.MM
+  6   256   # fMU_Tank_Qhp.tank.medium.MM
   0       1                       0                       0                
-  6   257   # tank.medium.preferredMediumStates
+  6   257   # fMU_Tank_Qhp.tank.medium.preferredMediumStates
   0       1                       0                       0                
-  6   257   # tank.medium.standardOrderComponents
+  6   257   # fMU_Tank_Qhp.tank.medium.standardOrderComponents
   0       0                       0                       0                
-  6   256   # tank.medium.T_degC
+  6   256   # fMU_Tank_Qhp.tank.medium.T_degC
   0       0                       0                       0                
-  6   256   # tank.medium.p_bar
+  6   256   # fMU_Tank_Qhp.tank.medium.p_bar
   0       0                       0                       0                
-  6   256   # tank.U
+  6   256   # fMU_Tank_Qhp.tank.U
   0       0                       0                       0                
-  6   256   # tank.der(U)
+  6   256   # fMU_Tank_Qhp.tank.der(U)
   0       0                       0                 1.0000000000000000E+100
-  6   256   # tank.m
+  6   256   # fMU_Tank_Qhp.tank.m
   0       0                       0                       0                
-  6   256   # tank.der(m)
+  6   256   # fMU_Tank_Qhp.tank.der(m)
   0       0                       0                       0                
-  6   256   # tank.mb_flow
+  6   256   # fMU_Tank_Qhp.tank.mb_flow
   0       0                       0                       0                
-  6   256   # tank.Hb_flow
+  6   256   # fMU_Tank_Qhp.tank.Hb_flow
   0       0                       0                       0                
-  6   256   # tank.Wb_flow
+  6   256   # fMU_Tank_Qhp.tank.Wb_flow
   0       0                       0                       0                
-  6  1281   # tank.initialize_p
+  6  1281   # fMU_Tank_Qhp.tank.initialize_p
   0       0                       0                       0                
-  6   258   # tank.nPorts
+  6   258   # fMU_Tank_Qhp.tank.nPorts
   0       1                       0                       0                
-  6   257   # tank.use_portsData
+  6   257   # fMU_Tank_Qhp.tank.use_portsData
   0       0                 -100000                  100000                
-  6   256   # tank.m_flow_nominal
+  6   256   # fMU_Tank_Qhp.tank.m_flow_nominal
   0       0                       0                 1.0000000000000000E+100
-  6   256   # tank.m_flow_small
+  6   256   # fMU_Tank_Qhp.tank.m_flow_small
   0       0                       0                       0                
-  6   257   # tank.use_Re
+  6   257   # fMU_Tank_Qhp.tank.use_Re
   0       1                       0                       0                
-  6   257   # tank.use_HeatTransfer
+  6   257   # fMU_Tank_Qhp.tank.use_HeatTransfer
   0       1                       0                       0                
-  6   258   # tank.heatTransfer.n
+  6   258   # fMU_Tank_Qhp.tank.heatTransfer.n
   0       0                       0                       0                
-  6   256   # tank.heatTransfer.surfaceAreas[1]
+  6   256   # fMU_Tank_Qhp.tank.heatTransfer.surfaceAreas[1]
   0       1                       0                       0                
-  6   257   # tank.heatTransfer.use_k
+  6   257   # fMU_Tank_Qhp.tank.heatTransfer.use_k
   0       0                       0                       0                
-  6   256   # tank.heatTransfer.k
+  6   256   # fMU_Tank_Qhp.tank.heatTransfer.k
   0  2.8814999999999998E+02       0                 1.0000000000000000E+100
-  6   256   # tank.heatTransfer.T_ambient
+  6   256   # fMU_Tank_Qhp.tank.heatTransfer.T_ambient
   0     100                       0                       0                
-  6   256   # tank.Re_turbulent
+  6   256   # fMU_Tank_Qhp.tank.Re_turbulent
   0       0                       0                 1.0000000000000000E+100
-  6  1280   # tank.fluidLevel_max
+  6  1280   # fMU_Tank_Qhp.tank.fluidLevel_max
   0       0                       0                       0                
-  6  1280   # tank.vesselArea
+  6  1280   # fMU_Tank_Qhp.tank.vesselArea
   0       0                       0                 1.0000000000000000E+100
-  6  1280   # tank.level_start_eps
+  6  1280   # fMU_Tank_Qhp.tank.level_start_eps
  -1  2.9314999999999998E+02       0                 1.0000000000000000E+100
-  1   280   # prescribedHeatFlow.T_ref
+  1   280   # fMU_Tank_Qhp.prescribedHeatFlow.T_ref
  -1       0                       0                       0                
-  1   280   # prescribedHeatFlow.alpha
+  1   280   # fMU_Tank_Qhp.prescribedHeatFlow.alpha
   0       0                       0                       0                
-  6   388   # prescribedHeatFlow.port.Q_flow
+  6   388   # fMU_Tank_Qhp.prescribedHeatFlow.port.Q_flow
   0       0                       0                       0                
-  6   256   # convection.Q_flow
+  6   256   # fMU_Tank_Qhp.convection.Q_flow
   0       0                       0                       0                
-  6   256   # convection.dT
+  6   256   # fMU_Tank_Qhp.convection.dT
   0  2.8814999999999998E+02       0                 1.0000000000000000E+100
-  6   260   # convection.fluid.T
- -1    5000                       0                       0                
-  5   256   # Q_hp_W
+  6   260   # fMU_Tank_Qhp.convection.fluid.T
+  0  2.7314999999999998E+02       0                       0                
+  6   256   # fMU_Tank_Qhp.add.u1
+ -1       1                       0                       0                
+  1   280   # fMU_Tank_Qhp.add.k1
+ -1       1                       0                       0                
+  1   280   # fMU_Tank_Qhp.add.k2
+  0  2.7314999999999998E+02       0                       0                
+  6   256   # fMU_Tank_Qhp.const.y
+  0  2.7314999999999998E+02       0                       0                
+  6   256   # fMU_Tank_Qhp.add1.u1
+ -1      -1                       0                       0                
+  1   280   # fMU_Tank_Qhp.add1.k1
+ -1       1                       0                       0                
+  1   280   # fMU_Tank_Qhp.add1.k2
  -1      25                       0                       0                
   5   256   # Tamb_db_C
-  0       0                       0                       0                
-  4   256   # Twat_C
-  0  2.7314999999999998E+02       0                       0                
-  6   256   # add.u1
- -1       1                       0                       0                
-  1   280   # add.k1
- -1       1                       0                       0                
-  1   280   # add.k2
-  0  2.7314999999999998E+02       0                       0                
-  6   256   # const.y
-  0  2.7314999999999998E+02       0                       0                
-  6   256   # add1.u1
- -1      -1                       0                       0                
-  1   280   # add1.k1
- -1       1                       0                       0                
-  1   280   # add1.k2
+ -1      70                       0                       0                
+  5   256   # RH_pct
+ -1      58                       0                       0                
+  5   256   # freq_Hz
  -1      20                       0                       0                
   5   256   # h_conv_in
+ -1      15                       0                       0                
+  5   256   # Twat_init_C
+  0       0                       0                       0                
+  4   256   # Twat_C
+  0       0                       0                       0                
+  4   256   # Power_HP_W
+  0       0                       0                       0                
+  4   256   # Q_HP_W
 
 
 # Matrix with 6 columns defining the initial value calculation
@@ -416,7 +464,7 @@ double initialValue(89,6)
 #   Which variables will be important for initialization and continue
 #   is indicated by value in column 6 & dsStartMasks.
 #
-char initialDescription(89,114)
+char initialDescription(105,114)
 Default ambient pressure [Pa|bar]
 Default ambient temperature [K|degC]
 Constant gravity acceleration [m/s2]
@@ -434,6 +482,18 @@ Default nominal mass flow rate [kg/s]
 Regularization of zero flow for |m_flow| < eps_m_flow*m_flow_nominal [1]
 Default small pressure drop for regularization of laminar and zero flow [Pa|bar]
 Default small mass flow rate for regularization of laminar and zero flow [kg/s]
+
+
+
+
+
+
+
+
+[K]
+[K]
+[K]
+
 Level height of tank [m]
 der(Level height of tank) [m/s]
 Actual tank volume [m3]
@@ -495,15 +555,19 @@ Heat flow rate (positive if flowing from outside into the component) [W]
 Heat flow rate from solid -> fluid [W]
 = solid.T - fluid.T [K,]
 Port temperature [K|degC]
-W [W:#(prefix=input)]
-[:#(prefix=input)]
-C
 Connector of Real input signal 1
 Gain of input signal 1
-Gain of input signal 2
+Gain of input signal 2 [1]
 Value of Real output
 Connector of Real input signal 1
 Gain of input signal 1
-Gain of input signal 2
+Gain of input signal 2 [1]
+[K:#(prefix=input)]
+0-100 [:#(prefix=input)]
+[:#(prefix=input)]
 W/m2`K [W/K:#(prefix=input)]
+[K:#(prefix=input)]
+C [K]
+W
+W [W]
 
