@@ -1,0 +1,102 @@
+# 热泵泳池机 MIL 联合仿真配置（全项目唯一参数来源）
+#
+# 结构：weather（工况源） + blocks（仿真图节点） + execution_order（因果顺序）
+#       + columns（结果列） + output（输出）
+# 换算法只需改 blocks.algo；换物理模型只需改 blocks.plant。
+
+simulation:
+  start_time: 0.0              # 仿真起始时间 (s)
+  stop_time: 5.0*24.0*3600.0   # 仿真结束时间 (s)，支持填算式（等价 432000.0，5 天）
+  step_size: 5.0               # 全局最小节拍 (s)；各 Block 的 sample_time 必须是它的整数倍
+  progress_columns: [Twat_C, freq_Hz, Q_HP_kW, COP]   # 进度打印中额外显示的列
+
+# ---------------------------------------------------------------------------
+# 环境工况源（内置信号源，不属于仿真图节点）
+# ---------------------------------------------------------------------------
+weather:
+  source_type: "csv"           # "csv" 用 csv_file；其他取值用 constant_condition
+  csv_file: "data/weather_sample.csv"
+  constant_condition:
+    Tamb_db_C: 25.0            # 干球温度 (℃)
+    RH: 70.0                   # 相对湿度 (%, 0~100)
+    Tamb_pool_C: 25.0          # 泳池环境温度 (℃)，联合模型不使用，可省略
+
+# ---------------------------------------------------------------------------
+# 仿真图节点
+#   type: fmu     -> FMI 2.0 Co-Simulation 模型
+#   type: python  -> 任意 Python 算法类
+# 端口引用写法: <block>.<port>；工况: weather.<key>；常量: const:<数值>；时间: time
+# ---------------------------------------------------------------------------
+blocks:
+  # 物理模型：热泵 + 泳池合并 FMU（Dymola 生成）
+  plant:
+    type: fmu
+    path: "../FMU_HP_Tank_RLF.fmu"
+    instance_name: FMU_HP_Tank_Inst
+    sample_time: 5.0
+    init:                      # 初始化模式前写入，作为模型的初始状态
+      Twat_init_C: 20.0        # 初始水温 (℃)
+    inputs:
+      Tamb_db_C: weather.Tamb_db_C
+      RH_pct: weather.RH
+      freq_Hz: algo.freq_Hz
+      UA_in: const:400.0      # 整机换热系数 UA (W/K)，恒定输入（数值不变时只写一次）
+    outputs: [Twat_C, Q_HP_W, Power_HP_W]
+
+  # 控制算法：进程内 Python 类，step(t, Tamb_db, RH, Twat_in) -> float
+  algo:
+    type: python
+    module: algorithms.heatpump_pid
+    class: HeatPumpPoolController
+    sample_time: 10.0          # 控制周期（步长的整数倍，否则自动对齐并提示）
+    params:
+      target_temp: 28.0        # 目标水温 (℃)
+      freq_min: 20.0           # 压缩机最低频率 (Hz)
+      freq_max: 90.0           # 压缩机最高频率 (Hz)
+      freq_init: 90.0          # 初始频率 (Hz)
+      deadband: 0.3            # 恒温死区半宽 (℃)
+      kp: 10.0
+      ki: 0.05
+      kd: 2.0
+      max_ramp_rate: 1.0       # 频率最大变化率 (Hz/s)
+      integral_min: -20.0      # 积分抗饱和下限
+      integral_max: 30.0       # 积分抗饱和上限
+    inputs:
+      Tamb_db: weather.Tamb_db_C
+      RH: weather.RH
+      Twat_in: plant.Twat_C
+    outputs:
+      freq_Hz: freq            # 端口名: step() 返回字典的键
+    state:
+      target_temp: target_temp # 只读状态，供结果列引用：algo.target_temp
+    initial_outputs:
+      freq_Hz: "state:current_freq"   # 首步前就被 plant 引用，取 reset() 后的初始频率
+
+# 因果顺序：同一节拍内按此顺序推进，靠后的 Block 供前面的 Block 使用上一周期值
+execution_order: [algo, plant]
+
+# ---------------------------------------------------------------------------
+# 结果列（顺序即 CSV 列顺序）
+#   直接写信号（time / weather.X / block.port / const:N）或算式（可引用前面的列）
+# ---------------------------------------------------------------------------
+columns:
+  time_s: time
+  time_h: "time_s/3600"
+  Tamb_db_C: weather.Tamb_db_C
+  RH: weather.RH
+  Twat_C: plant.Twat_C
+  target_temp_C: algo.target_temp
+  temp_error_C: "target_temp_C-Twat_C"
+  freq_Hz: algo.freq_Hz
+  Q_HP_W: plant.Q_HP_W
+  Q_HP_kW: "Q_HP_W/1000"
+  Power_HP_W: plant.Power_HP_W
+  Power_HP_kW: "Power_HP_W/1000"
+  COP: "safe_div(Q_HP_W, Power_HP_W)"
+
+output:
+  output_dir: "results"
+  csv_name: "simulation_results.csv"
+  plot_name: "simulation_plot.png"
+  save_csv: true
+  save_plot: true

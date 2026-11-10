@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+
+# Dymola FMU 运行时会在当前目录写入该最终状态文件（每次仿真重新生成，非工程资产）
+dsfinal.txt

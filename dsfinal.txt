@@ -391,7 +391,7 @@ double initialValue(98,6)
   5   256   # freq_Hz
  -1      20                       0                       0                
   5   256   # UA_in
- -1      15                       0                       0                
+ -1      20                       0                       0                
   5   256   # Twat_init_C
   0       0                       0                       0                
   4   256   # Twat_C
