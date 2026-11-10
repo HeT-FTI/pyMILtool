@@ -11,7 +11,7 @@ models:
   # 热泵 + 泳池联合模型 FMU（原热泵性能 FMU 与泳池散热 FMU 已合并）
   fmu:
     path: "FMU_HP_Tank_RLF.fmu"
-    h_conv_in: 200.0         # 对流换热系数 (W/K)，恒定输入：初始化后写入一次
+    UA_in: 200.0             # 整机换热系数 UA (W/K)，恒定输入：初始化后写入一次
     Twat_init_C: 15.0        # 初始水温 (℃)，初始化前写入 FMU
 
 # 环境工况输入配置

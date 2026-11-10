@@ -1,5 +1,40 @@
 # 修改记录（revise_records）
 
+---
+
+## 〇、2026-11-10 FMU 输入接口改名：`h_conv_in` → `UA_in`
+
+> 变更来源：模型侧只把输入变量 `h_conv_in` 改名为 `UA_in`（整机换热系数，单位 `W/K`、
+> 初值 `20.0`、description `W/K` 均未变），其余 7 个变量的名称/因果/类型/单位/初值完全不变。
+> FMU guid：`ca2c7179-f127-4519-b1da-0bafffd6671e` → `05b11677-f127-4519-b1da-0bafffd6671e`。
+> 验证状态：旧工程与新工程均全流程跑通，5 天闭环 13 列结果完全一致（末态水温 27.82 ℃）。
+
+### 旧工程（`core/`、`main.py`、`config/`）改动清单
+
+| 文件 | 位置 | 改动 |
+|---|---|---|
+| `core/co_simulator.py` | 文件头注释 | 输入变量清单 `h_conv_in` → `UA_in`，并注明原变量名 |
+| `core/co_simulator.py` | 常量定义 | `FMU_IN_HCONV = "h_conv_in"` → `FMU_IN_UA = "UA_in"` |
+| `core/co_simulator.py` | `_validate_variables()` | 必填变量清单同步改为 `FMU_IN_UA` |
+| `core/co_simulator.py` | `CoSimulator.__init__` | 形参 `h_conv_in` → `ua_in`；属性 `self.h_conv_in` → `self.ua_in`；docstring 改为"整机换热系数 UA (W/K)" |
+| `core/co_simulator.py` | 初始化写值 / 启动打印 / 循环注释 | `FMU_IN_UA: self.ua_in`；打印 `UA_in=... W/K` |
+| `main.py` | `CoSimulator(...)` 调用 | `h_conv_in=_require(cfg, "models.fmu.h_conv_in")` → `ua_in=_require(cfg, "models.fmu.UA_in")` |
+| `config/simulation_config.yaml` | `models.fmu` | 键 `h_conv_in: 200.0` → `UA_in: 200.0`，注释改为"整机换热系数 UA (W/K)" |
+
+### 新工程（`pymil_blocks/`）改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `config/simulation_config.yaml` | `blocks.plant.inputs`：`h_conv_in: const:200.0` → `UA_in: const:200.0`（**引擎代码零改动**，FMU 变量名只在 YAML 出现一次） |
+
+### 说明
+
+- 参数值仍为 `200.0 W/K`，未做数值调整，因此仿真结果与改名前的 FMU 逐位一致。
+- `dsfinal.txt` 为 Dymola 生成的最终状态文件，仍是改名前的版本（第 206、414 行仍为 `h_conv_in`），
+  需要从 Dymola 重新导出后覆盖；它不参与仿真计算。
+
+---
+
 > 修改主题：修复 `core/co_simulator.py` 联合仿真引擎中已识别的 13 项问题，并同步修正 `config/simulation_config.yaml` 中的变量名与注释。
 > 验证状态：已通过实测（重复运行一致性、控制周期对齐、越界步、变量校验报错、YAML 全流程）。
 

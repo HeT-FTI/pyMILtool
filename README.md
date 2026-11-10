@@ -18,7 +18,7 @@ flowchart LR
     end
 
     subgraph FMU_Block ["Dymola FMU: 热泵 + 泳池联合模型"]
-        FMU["FMU_HP_Tank_RLF.fmu<br/>输入: Tamb_db_C, RH_pct (0~100), freq_Hz, h_conv_in, Twat_init_C<br/>输出: Twat_C (℃), Q_HP_W (W), Power_HP_W (W)"]
+        FMU["FMU_HP_Tank_RLF.fmu<br/>输入: Tamb_db_C, RH_pct (0~100), freq_Hz, UA_in, Twat_init_C<br/>输出: Twat_C (℃), Q_HP_W (W), Power_HP_W (W)"]
     end
 
     Weather -->|Tamb_db, RH| Controller
@@ -43,16 +43,26 @@ flowchart LR
 | `Tamb_db_C` | Input | 环境干球温度（热泵与泳池散热共用） | ℃ | 25.0 |
 | `RH_pct` | Input | 环境相对湿度（范围 0~100） | % | 70.0 |
 | `freq_Hz` | Input | 压缩机运行频率（来自 Python 控制算法） | Hz | 58.0 |
-| `h_conv_in` | Input | 对流换热系数（恒定输入） | W/K | 20.0 |
+| `UA_in` | Input | 整机换热系数 UA（恒定输入） | W/K | 20.0 |
 | `Twat_init_C` | Input | 初始水温（Python 在初始化前写入，见配置项） | ℃ | 25.0 |
 | `Twat_C` | Output | 泳池当前水温反馈 | ℃ | - |
 | `Q_HP_W` | Output | 热泵产生的制热量 | W | - |
 | `Power_HP_W` | Output | 压缩机输入功率 | W | - |
 
 > 注意：表中"默认初值"是 FMU `modelDescription.xml` 中声明的 `start` 值，实际运行时由配置决定
-> （`h_conv_in`、`Twat_init_C` 取第 5 节 YAML 中的值）。
-> XML 中 `Tamb_db_C`、`Twat_init_C` 标注单位为 `K`，但模型实际按 **℃** 解释（实测写入 10 输出 10℃）；
-> `h_conv_in` 的 description 写作 `W/m2K`、单位却为 `W/K`，实际取值需与模型标定保持一致。
+> （`UA_in`、`Twat_init_C` 取第 5 节 YAML 中的值）。
+>
+> **单位（2026-11-10 FMU 更新后）**：`Tamb_db_C`、`Twat_init_C`、`Twat_C` 已改为声明
+> `unit="degC"`（`<Unit name="degC"><BaseUnit K="1" offset="273.15"/></Unit>`），
+> `UA_in` 单位与 description 均为 `W/K`，`RH_pct` 的 description 标注 `0-100`。
+> 旧版 FMU 曾把这三个变量标注为 `K`（与 ℃ 的实际语义不符），现已修正。
+> 该改动只影响元数据：`fmpy` 仅在 `displayUnit` 换算时使用 `offset`，
+> 写读变量本身不做偏移；已实测新旧 FMU 在 168 组工况（频率 × 环温 × 湿度）下输出完全一致。
+>
+> **接口改名（2026-11-10 第二次更新）**：输入变量 `h_conv_in` 更名为 `UA_in`
+> （整机换热系数，单位 `W/K`、初值 `20.0`、description `W/K` 均未变），
+> 其余 7 个变量的名称/因果/类型/单位/初值完全不变。
+> 代码侧对应改为 `FMU_IN_UA = "UA_in"`、`CoSimulator(ua_in=...)`、`models.fmu.UA_in`。
 
 ---
 
@@ -152,7 +162,7 @@ python main.py
 | :--- | :--- |
 | `simulation.start_time` / `stop_time` / `step_size` / `control_period` | 仿真起始/结束时间、步长、控制周期（支持算式，如 `5.0*24.0*3600.0`） |
 | `models.fmu.path` | 联合模型 FMU 路径 |
-| `models.fmu.h_conv_in` | 对流换热系数 (W/K) |
+| `models.fmu.UA_in` | 整机换热系数 UA (W/K) |
 | `models.fmu.Twat_init_C` | 初始水温 (℃) |
 | `weather.source_type` / `csv_file` / `constant_condition` | 环境工况来源；`constant_condition` 仅在 `source_type: "constant"` 时使用 |
 | `controller.*` | 目标水温、频率上下限、死区、PID 参数等 |

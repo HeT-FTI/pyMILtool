@@ -102,7 +102,7 @@ int settings(13,1)
 
 
 #    Names of initial variables
-char initialName(105,48)
+char initialName(98,48)
 system.p_ambient
 system.T_ambient
 system.g
@@ -193,23 +193,16 @@ fMU_Tank_Qhp.prescribedHeatFlow.port.Q_flow
 fMU_Tank_Qhp.convection.Q_flow
 fMU_Tank_Qhp.convection.dT
 fMU_Tank_Qhp.convection.fluid.T
-fMU_Tank_Qhp.add.u1
-fMU_Tank_Qhp.add.k1
-fMU_Tank_Qhp.add.k2
-fMU_Tank_Qhp.const.y
-fMU_Tank_Qhp.add1.u1
-fMU_Tank_Qhp.add1.k1
-fMU_Tank_Qhp.add1.k2
 Tamb_db_C
 RH_pct
 freq_Hz
-h_conv_in
+UA_in
 Twat_init_C
 Twat_C
 Power_HP_W
 Q_HP_W
 
-double initialValue(105,6)
+double initialValue(98,6)
  -1  1.0132500000000000E+05       0                 1.0000000000000000E+100
   1   280   # system.p_ambient
  -1  2.9314999999999998E+02       0                 1.0000000000000000E+100
@@ -390,20 +383,6 @@ double initialValue(105,6)
   6   256   # fMU_Tank_Qhp.convection.dT
   0  2.8814999999999998E+02       0                 1.0000000000000000E+100
   6   260   # fMU_Tank_Qhp.convection.fluid.T
-  0  2.7314999999999998E+02       0                       0                
-  6   256   # fMU_Tank_Qhp.add.u1
- -1       1                       0                       0                
-  1   280   # fMU_Tank_Qhp.add.k1
- -1       1                       0                       0                
-  1   280   # fMU_Tank_Qhp.add.k2
-  0  2.7314999999999998E+02       0                       0                
-  6   256   # fMU_Tank_Qhp.const.y
-  0  2.7314999999999998E+02       0                       0                
-  6   256   # fMU_Tank_Qhp.add1.u1
- -1      -1                       0                       0                
-  1   280   # fMU_Tank_Qhp.add1.k1
- -1       1                       0                       0                
-  1   280   # fMU_Tank_Qhp.add1.k2
  -1      25                       0                       0                
   5   256   # Tamb_db_C
  -1      70                       0                       0                
@@ -411,7 +390,7 @@ double initialValue(105,6)
  -1      58                       0                       0                
   5   256   # freq_Hz
  -1      20                       0                       0                
-  5   256   # h_conv_in
+  5   256   # UA_in
  -1      15                       0                       0                
   5   256   # Twat_init_C
   0       0                       0                       0                
@@ -464,7 +443,7 @@ double initialValue(105,6)
 #   Which variables will be important for initialization and continue
 #   is indicated by value in column 6 & dsStartMasks.
 #
-char initialDescription(105,114)
+char initialDescription(98,114)
 Default ambient pressure [Pa|bar]
 Default ambient temperature [K|degC]
 Constant gravity acceleration [m/s2]
@@ -492,7 +471,7 @@ Default small mass flow rate for regularization of laminar and zero flow [kg/s]
 
 [K]
 [K]
-[K]
+[degC]
 
 Level height of tank [m]
 der(Level height of tank) [m/s]
@@ -555,19 +534,12 @@ Heat flow rate (positive if flowing from outside into the component) [W]
 Heat flow rate from solid -> fluid [W]
 = solid.T - fluid.T [K,]
 Port temperature [K|degC]
-Connector of Real input signal 1
-Gain of input signal 1
-Gain of input signal 2 [1]
-Value of Real output
-Connector of Real input signal 1
-Gain of input signal 1
-Gain of input signal 2 [1]
-[K:#(prefix=input)]
+[degC:#(prefix=input)]
 0-100 [:#(prefix=input)]
 [:#(prefix=input)]
-W/m2`K [W/K:#(prefix=input)]
-[K:#(prefix=input)]
-C [K]
+W/K [W/K:#(prefix=input)]
+[degC:#(prefix=input)]
+C [degC]
 W
 W [W]
 

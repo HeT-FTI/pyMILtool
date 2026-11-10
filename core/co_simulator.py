@@ -13,15 +13,16 @@ from .controller import BaseController
 # FMU 变量名常量：必须与 FMU_HP_Tank_RLF.fmu 的 modelDescription.xml 完全一致。
 # 更换 FMU 时只需修改这里，run() 启动阶段会自动校验，缺失会给出明确报错。
 # 当前合并 FMU 实际变量：
-#   输入: Tamb_db_C / RH_pct / freq_Hz / h_conv_in / Twat_init_C
+#   输入: Tamb_db_C / RH_pct / freq_Hz / UA_in / Twat_init_C
 #   输出: Twat_C / Q_HP_W / Power_HP_W
 # 说明: Twat_init_C 为初始水温，由 Python 在初始化前写入（对应 initial_water_temp），
 #       未指定时沿用 FMU 的 start 值。
+#       UA_in 为整机换热系数 (W/K)，原变量名 h_conv_in 已由模型侧改名。
 # ---------------------------------------------------------------------------
 FMU_IN_TAMB = "Tamb_db_C"
 FMU_IN_RH = "RH_pct"
 FMU_IN_FREQ = "freq_Hz"
-FMU_IN_HCONV = "h_conv_in"
+FMU_IN_UA = "UA_in"
 FMU_IN_TWAT_INIT = "Twat_init_C"
 
 FMU_OUT_TWAT = "Twat_C"
@@ -42,7 +43,7 @@ class CoSimulator:
         stop_time: float,
         step_size: float,
         control_period: float,
-        h_conv_in: float,
+        ua_in: float,
         initial_water_temp: Optional[float] = None
     ):
         """
@@ -56,7 +57,7 @@ class CoSimulator:
         :param stop_time: 仿真终止时间 (s)
         :param step_size: FMU 仿真计算步长 (s)
         :param control_period: 控制算法执行采样周期 (s)，会自动对齐为 step_size 的整数倍
-        :param h_conv_in: 泳池对流换热系数参数 (W/K)
+        :param ua_in: 整机换热系数 UA (W/K)，写入 FMU 的 UA_in
         :param initial_water_temp: 初始水温 (℃)，写入 FMU 的 Twat_init_C 作为初始状态；
                                    None 表示沿用 FMU 自带的 start 值
         """
@@ -68,7 +69,7 @@ class CoSimulator:
         self.stop_time = float(stop_time)
         self.step_size = float(step_size)
         self.control_period = float(control_period)
-        self.h_conv_in = float(h_conv_in)
+        self.ua_in = float(ua_in)
         self.initial_water_temp = (None if initial_water_temp is None
                                    else float(initial_water_temp))
 
@@ -157,7 +158,7 @@ class CoSimulator:
             return
 
         required: List[str] = [
-            FMU_IN_TAMB, FMU_IN_RH, FMU_IN_FREQ, FMU_IN_HCONV, FMU_IN_TWAT_INIT,
+            FMU_IN_TAMB, FMU_IN_RH, FMU_IN_FREQ, FMU_IN_UA, FMU_IN_TWAT_INIT,
             FMU_OUT_TWAT, FMU_OUT_QHP, FMU_OUT_POWER
         ]
 
@@ -213,7 +214,7 @@ class CoSimulator:
                 FMU_IN_TAMB: tamb_db,
                 FMU_IN_RH: rh,
                 FMU_IN_FREQ: current_freq,
-                FMU_IN_HCONV: self.h_conv_in
+                FMU_IN_UA: self.ua_in
             })
 
             twat_init_input = float(self.fmu.get_real(FMU_IN_TWAT_INIT))
@@ -229,7 +230,7 @@ class CoSimulator:
                   f"步长 dt={self.step_size}s, 控制周期={self.control_period}s "
                   f"(每 {self.control_step_interval} 步控制一次), "
                   f"初始水温={current_twat:.2f}℃ (FMU Twat_init_C={twat_init_input:.2f}℃), "
-                  f"目标水温={target_temp:.2f}℃, h_conv_in={self.h_conv_in:g} W/K")
+                  f"目标水温={target_temp:.2f}℃, UA_in={self.ua_in:g} W/K")
 
             # 记录初始时刻状态，保证结果曲线包含 t=start_time 起点
             records.append(self._make_record(current_time, tamb_db, rh,
@@ -262,7 +263,7 @@ class CoSimulator:
 
                 # -------------------------------------------------------------
                 # 3. 更新并推进联合模型 FMU
-                # 输入: Tamb_db_C, RH_pct, freq_Hz；h_conv_in 已在此前写入一次
+                # 输入: Tamb_db_C, RH_pct, freq_Hz；UA_in 已在此前写入一次
                 # -------------------------------------------------------------
                 self.fmu.set_real({
                     FMU_IN_TAMB: tamb_db,

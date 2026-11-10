@@ -150,7 +150,7 @@ def main():
         stop_time=stop_time,
         step_size=step_size,
         control_period=control_period,
-        h_conv_in=_require(cfg, "models.fmu.h_conv_in"),
+        ua_in=_require(cfg, "models.fmu.UA_in"),
         initial_water_temp=_require(cfg, "models.fmu.Twat_init_C")
     )
 
