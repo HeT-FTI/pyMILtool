@@ -39,7 +39,9 @@ flowchart LR
 ```
 pymil_blocks/
 ├── main.py                       # 入口：读 YAML -> 建图 -> 仿真 -> 输出
-├── config/simulation_config.yaml # 全项目唯一参数来源
+├── config/
+│   ├── simulation_config.yaml    # PID 基线配置
+│   └── simulation_config_aipump.yaml  # AIpump AI 算法 MIL 配置
 ├── core/
 │   ├── config.py                 # YAML 加载、必填校验、相对路径解析
 │   ├── expr.py                   # 安全算式求值（列定义、YAML 算式）
@@ -51,13 +53,23 @@ pymil_blocks/
 │       ├── base.py               # Block 协议
 │       ├── fmu_block.py          # FMU 节点
 │       └── python_block.py       # Python 算法节点（签名自适应）
+├── AIpump/                       # 热泵泳池 AI 算法原始实现
+│   ├── control.py                # 预热 / k_loss 标定 / 反向 DP / 下发编排
+│   ├── pump.py                   # 制热/耗电四维表
+│   ├── pool.py                   # 水池散热模型
+│   ├── link.py                   # 原 TCP 寄存器协议层（MIL 不使用）
+│   └── sim.py                    # 原仿真器进程接口（MIL 不使用）
 ├── algorithms/
 │   ├── base.py                   # BaseController（可选）
 │   ├── heatpump_pid.py           # 变频恒温 PID 算法模板
-│   └── example_ratio.py          # 同事风格算法示例（字典签名 + 返回 dict）
+│   ├── example_ratio.py          # 同事风格算法示例（字典签名 + 返回 dict）
+│   └── aipump_controller.py      # AIpump -> PythonBlock 适配器
 ├── visualization/visualizer.py   # 曲线与指标
-├── tests/smoke_test.py           # 框架自检（7 项，含可重复性与校验）
-├── data/weather_sample.csv
+├── tests/smoke_test.py           # 框架自检（10 项，含 AIpump MIL 冒烟）
+├── data/
+│   ├── weather_sample.csv        # PID 基线工况
+│   ├── weather_aipump.csv        # AIpump MIL 工况（5 天，20~23℃）
+│   └── price_sample.csv          # 24 h 分时电价曲线
 └── results/                      # 输出目录
 ```
 
@@ -72,6 +84,8 @@ pymil_blocks/
 cd pymil_blocks
 pip install -r requirements.txt
 python main.py                # 5 天闭环仿真，输出 results/*.csv 与 *.png
+python main.py --config config/simulation_config_aipump.yaml
+                              # AIpump AI 算法 + 同一 FMU 的 5 天 MIL
 python tests/smoke_test.py    # 框架自检
 ```
 
@@ -192,6 +206,75 @@ def step(self, inputs) -> dict                     # 不关心时间
 
 同一张图里放两个算法 + 两个被控对象，各自闭环，结果列分别取 `algo_a.freq_Hz`、`algo_b.freq_Hz` 即可。调度器天然支持，无需改代码。
 
+### 5.6 AIpump 热泵泳池 AI 算法（MIL 示例）
+
+`AIpump/` 是热泵泳池的 AI 控制算法原始实现：输入环境温度、进水温度、气象
+预报与分时电价，经「满频预热 → 散热系数 `k_loss` 在线标定 → 反向 DP 规划」
+输出压缩机频率。它原本通过 TCP 寄存器与独立 simulator 交互；本工程用
+`algorithms/aipump_controller.py` 把它接到统一 Block 协议上，**不需要启动
+AIpump 自带的 simulator 进程**：
+
+| AIpump 原始量 | MIL 中的来源 |
+| :--- | :--- |
+| 1200 进水温度 / 1206 环境温度 | `inputs.Twat_in: plant.Twat_C` / `inputs.Tamb_db: weather.Tamb_db_C` |
+| 1348~1467 气象预报（5 组 × 24 点 × 2 h） | `params.weather_csv`（CSV 插值，缺列用默认值） |
+| 1300~1347 电价 48 点 × 1 h | `params.price_csv`（`hour,price` 日曲线或绝对时序） |
+| 1003 目标 / 1049 面积 / 1038 深度 / 1050 预算 | `params.target_temp / area_m2 / depth_m / ramp_h` |
+| 5000 频率命令 | `outputs.freq_Hz -> plant.freq_Hz` |
+
+> `area_m2=20`、`depth_m=1.5` 对应本 FMU 约 30 m³ 的水体热容；换用其它
+> 物理模型时，应按实际池体几何修改这两个参数，`k_loss` 标定才有意义。
+
+适配器复用的是 `AIpump/pump.py`（制热/耗电表）、`AIpump/pool.py`（散热模型）
+和 `AIpump/control.py` 的 DP/标定函数；`link.py` 的 TCP 通信与 `sim.py` 的
+仿真器进程接口不参与 MIL（仅作为模块依赖被加载，不会建立连接或启动进程）。
+
+```yaml
+algo:
+  type: python
+  module: algorithms.aipump_controller
+  class: AIPumpController
+  sample_time: 3600.0          # AIpump 控制步长固定 1 h
+  params:
+    target_temp: 28.0
+    ramp_h: 120.0              # 1050 到温预算
+    area_m2: 20.0
+    depth_m: 1.5
+    freq_min: 27.0             # AIpump 制热表频率轴下限
+    freq_max: 90.0
+    warmup_min: 60.0
+    weather_csv: data/weather_aipump.csv
+    price_csv: data/price_sample.csv
+    calibrate: true
+```
+
+MIL 相关的两个开关：
+
+* `strict`：默认 `false`。低频运行时 1 h 温升可能小于 AIpump 的标定门限
+  （0.1 ℃），或 DP 判定不可行；MIL 中打印警告并沿用上次 `k_loss`/停机，
+  保证联合仿真继续。设为 `true` 则完全复现 AIpump 的 fail-fast。
+* `reached_latch` / `reached_deadband`：AIpump 原程序到温后退出、由主控接管。
+  MIL 中没有主控，默认到温后输出 0，水温跌破「目标 - 回差（0.2 ℃）」后重新
+  进入规划，形成恒温循环；`reached_latch: true` 可改成到温即永久退出。
+
+运行结果（`results/aipump/`，5 天 × 5 s）：
+
+| 指标 | 结果 |
+| :--- | :--- |
+| 初始 / 终态水温 | 24.00 ℃ / 27.73 ℃（回差循环，峰值 28.03 ℃） |
+| 首次到温 | 约 61.8 h（之后按 0.2 ℃ 回差恒温循环） |
+| 频率范围 | 0（到温停机）~ 90 Hz；规划段最低 27 Hz |
+| `k_loss` 标定 | 1.0 → 0.655 → 0.573（1 h 温升不足 0.1 ℃ 后保持） |
+| 总耗电 / 总制热 | 35.78 kWh / 399.83 kWh |
+
+> `data/weather_aipump.csv` 是 5 天合成工况（20.0~23.0 ℃、RH 62%~77%），
+> 特意保持在 AIpump 制热表环境轴 [20, 40] ℃ 内，并让水温始终高于环温，
+> 以便 `k_loss` 的能量平衡有意义。换成其它工况只需改 CSV 与 `params`。
+>
+> 规划视界超过 AIpump 的 48 h 数据覆盖（24 点 × 2 h 预报、48 点 × 1 h 电价）时，
+> 原始算法会打印一次 `[WARN]` 并把最后 24 h 的数据循环延展；这是 AIpump 的
+> 既定行为，不影响 MIL 闭环。
+
 ---
 
 ## 6. 调度语义（与旧引擎等价）
@@ -233,7 +316,7 @@ def step(self, inputs) -> dict                     # 不关心时间
 
 `tests/smoke_test.py` 另覆盖：可重复性（同配置两次运行完全相同）、采样周期自动对齐、
 未知端口/错误 FMU 变量报错、字典风格算法接入、常数工况源、单位换算 `scale/offset`、
-`state` 别名写错时报错（共 9 项）。
+`state` 别名写错时报错、AIpump 适配器 + FMU 短时程 MIL（共 10 项）。
 
 ### 8.1 FMU 版本更新后的复验（2026-11-10）
 

@@ -1,0 +1,115 @@
+# AIpump 热泵泳池 AI 控制算法的 MIL 联合仿真配置
+#
+# 与 simulation_config.yaml（PID 基线）结构完全一致，只是把 blocks.algo 换成
+# algorithms/aipump_controller.AIPumpController。运行：
+#     python main.py --config config/simulation_config_aipump.yaml
+#
+# 算法每 1 h 决策一次：输入当前环境温度/湿度/水温，结合气象预报与电价，
+# 输出压缩机频率；物理模型仍是同一个 FMU_HP_Tank_RLF.fmu。
+
+simulation:
+  start_time: 0.0
+  stop_time: 5.0*24.0*3600.0   # 与 AIpump 的 120 h 规划预算一致（5 天）
+  step_size: 5.0
+  progress_columns: [Twat_C, freq_Hz, k_loss, Q_HP_kW, COP]
+
+# ---------------------------------------------------------------------------
+# 环境工况源：AIpump 制热表的环境轴为 20~40 ℃、RH 0.5~0.9，
+# 这里使用专门生成的 5 天测试工况 data/weather_aipump.csv。
+# ---------------------------------------------------------------------------
+weather:
+  source_type: "csv"
+  csv_file: "data/weather_aipump.csv"
+  constant_condition:
+    Tamb_db_C: 24.0
+    RH: 70.0
+    Tamb_pool_C: 24.0
+
+blocks:
+  plant:
+    type: fmu
+    path: "./FMU_HP_Tank_RLF.fmu"
+    instance_name: FMU_HP_Tank_Inst
+    sample_time: 5.0
+    init:
+      Twat_init_C: 24.0
+    inputs:
+      Tamb_db_C: weather.Tamb_db_C
+      RH_pct: weather.RH
+      freq_Hz: algo.freq_Hz
+      UA_in: const:400.0
+    outputs: [Twat_C, Q_HP_W, Power_HP_W]
+
+  # AIpump 决策核心：预热 -> k_loss 标定 -> 反向 DP -> 频率平滑
+  algo:
+    type: python
+    module: algorithms.aipump_controller
+    class: AIPumpController
+    sample_time: 3600.0        # AIpump 的控制步长固定为 1 h
+    params:
+      target_temp: 28.0        # 目标水温 (℃)
+      ramp_h: 120.0            # 1050 到温预算 (h)，与仿真时长一致
+      area_m2: 20.0            # 池水表面积 (m2)
+      depth_m: 1.5             # 池水平均深度 (m)
+      freq_min: 27.0           # AIpump 制热表频率轴下限 (Hz)
+      freq_max: 90.0           # 频率上限 (Hz)
+      freq_init: 90.0          # 首行输出初值（预热满频）
+      warmup_min: 60.0         # 开机满频预热时长 (min)
+      control_step_s: 3600.0   # 控制步长 (s)
+      k_loss_init: 1.0         # 散热系数初值，预热后在线标定
+      calibrate: true          # 逐小时用能量平衡校正 k_loss
+      strict: false            # MIL 下标定/规划失败继续推进；true 则 fail-fast
+      reached_deadband: 0.2    # 到温后水温跌破目标-回差时重新进入规划 (℃)
+      reached_latch: false     # true = 完全复现 AIpump 的“到温即退出”语义
+      weather_csv: "data/weather_aipump.csv"
+      price_csv: "data/price_sample.csv"
+      default_price: 0.60      # 无电价 CSV 时的平电价 (元/kWh)
+      default_wind_ms: 1.0
+      default_rain_mm_h: 0.0
+      ai_enabled: 1            # 1 = AI 使能；0 = 不输出
+      eco_level: 1
+      verbose: true
+    inputs:
+      Tamb_db: weather.Tamb_db_C
+      RH: weather.RH
+      Twat_in: plant.Twat_C
+    outputs:
+      freq_Hz: freq
+    state:
+      target_temp: target_temp
+      k_loss: k_loss
+      mode: mode
+      countdown_hours: countdown_hours
+      planned_cost_yuan: planned_cost_yuan
+      fastest_hours: fastest_hours
+    initial_outputs:
+      freq_Hz: "state:current_freq"
+
+execution_order: [algo, plant]
+
+columns:
+  time_s: time
+  time_h: "time_s/3600"
+  Tamb_db_C: weather.Tamb_db_C
+  RH: weather.RH
+  Twat_C: plant.Twat_C
+  target_temp_C: algo.target_temp
+  temp_error_C: "target_temp_C-Twat_C"
+  freq_Hz: algo.freq_Hz
+  ai_mode: algo.mode
+  k_loss: algo.k_loss
+  countdown_h: algo.countdown_hours
+  planned_cost_yuan: algo.planned_cost_yuan
+  fastest_h: algo.fastest_hours
+  Q_HP_W: plant.Q_HP_W
+  Q_HP_kW: "Q_HP_W/1000"
+  Power_HP_W: plant.Power_HP_W
+  Power_HP_kW: "Power_HP_W/1000"
+  COP: "safe_div(Q_HP_W, Power_HP_W)"
+
+output:
+  output_dir: "results/aipump"
+  csv_name: "simulation_results.csv"
+  plot_name: "simulation_plot.png"
+  save_csv: true
+  save_plot: true

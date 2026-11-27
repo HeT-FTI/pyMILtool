@@ -18,6 +18,7 @@ from core.config import Config      # noqa: E402
 from core.scheduler import Scheduler  # noqa: E402
 
 BASE = Config.load(os.path.join(ROOT, "config", "simulation_config.yaml"))
+AIPUMP_BASE = Config.load(os.path.join(ROOT, "config", "simulation_config_aipump.yaml"))
 STOP = 600.0
 
 
@@ -48,7 +49,8 @@ def test_baseline_columns_and_horizon():
     assert len(df) == int(STOP / 5.0) + 1, len(df)
     assert df["time_s"].iloc[0] == 0.0 and df["time_s"].iloc[-1] == STOP
     # 首行频率取算法初始值（state:current_freq），不是 0
-    assert df["freq_Hz"].iloc[0] == 55.0, df["freq_Hz"].iloc[0]
+    expected_init = BASE.require("blocks.algo.params.freq_init")
+    assert df["freq_Hz"].iloc[0] == expected_init, df["freq_Hz"].iloc[0]
     assert df["target_temp_C"].iloc[0] == 28.0
 
 
@@ -149,6 +151,24 @@ def test_missing_state_reports_clearly():
         raise AssertionError("state 属性不存在却未报错")
 
 
+def test_aipump_mil_smoke():
+    """AIpump 适配器 + FMU 的短时程 MIL 冒烟测试"""
+    data = copy.deepcopy(AIPUMP_BASE.raw())
+    data["simulation"]["stop_time"] = 3.0 * 3600.0
+    params = data["blocks"]["algo"]["params"]
+    params.update({"ramp_h": 6.0, "target_temp": 25.0, "verbose": False})
+
+    df, output = run(Config.from_dict(data, ROOT))
+
+    assert len(df) == int(3.0 * 3600.0 / 5.0) + 1, len(df)
+    assert df["freq_Hz"].between(0.0, params["freq_max"]).all()
+    # 预热一小时内保持满频，之后才进入 DP 决策
+    warmup = df[df["time_s"] < 3600.0]
+    assert (warmup["freq_Hz"] == params["freq_max"]).all()
+    assert df["k_loss"].iloc[-1] > 0.0
+    assert "AIpump" in output
+
+
 TESTS = [
     test_baseline_columns_and_horizon,
     test_repeatable,
@@ -159,6 +179,7 @@ TESTS = [
     test_constant_weather_source,
     test_unit_scale_and_offset,
     test_missing_state_reports_clearly,
+    test_aipump_mil_smoke,
 ]
 
 

@@ -2,8 +2,9 @@
 热泵泳池机 MIL 联合仿真入口
 
 流程：读 YAML -> 建仿真图 -> 闭环仿真 -> 保存 CSV/曲线 -> 打印指标。
-所有参数只来自 config/simulation_config.yaml，本文件不定义任何数值默认值。
+所有参数只来自 YAML 配置文件（默认 config/simulation_config.yaml），本文件不定义任何数值默认值。
 """
+import argparse
 import os
 import sys
 
@@ -18,6 +19,7 @@ DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 
 def main(config_path: str = DEFAULT_CONFIG_PATH) -> None:
+    print(f">>> 配置文件: {os.path.abspath(config_path)}")
     cfg = Config.load(config_path)
     df = Scheduler(cfg).run()
 
@@ -36,5 +38,15 @@ def main(config_path: str = DEFAULT_CONFIG_PATH) -> None:
     visualizer.print_summary_metrics(df)
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="热泵泳池机 MIL 联合仿真")
+    parser.add_argument(
+        "-c", "--config", default=DEFAULT_CONFIG_PATH,
+        help="YAML 配置文件路径（默认 config/simulation_config.yaml）",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    main()
+    args = _parse_args()
+    main(args.config)
