@@ -61,11 +61,21 @@ blocks:
       strict: false            # MIL 下标定/规划失败继续推进；true 则 fail-fast
       reached_deadband: 0.2    # 到温后水温跌破目标-回差时重新进入规划 (℃)
       reached_latch: false     # true = 完全复现 AIpump 的“到温即退出”语义
+      smooth_alpha: 0.6        # 频率平滑系数；null = 用 AIpump 默认 0.6
       weather_csv: "data/weather_aipump.csv"
+      forecast_csv: ""          # 规划用预报源；留空 = 与 weather_csv 同源（完美预报）
       price_csv: "data/price_sample.csv"
       default_price: 0.60      # 无电价 CSV 时的平电价 (元/kWh)
       default_wind_ms: 1.0
       default_rain_mm_h: 0.0
+      noise_twat_c: 0.0        # 水温传感器白噪声标准差 (℃)，仅作用于算法输入
+      noise_tamb_c: 0.0        # 环温传感器白噪声标准差 (℃)
+      noise_rh_pct: 0.0        # 湿度传感器白噪声标准差 (%)
+      quantize_twat_c: 0.0     # 水温量化步长 (℃)，0 = 不量化
+      quantize_tamb_c: 0.0
+      quantize_rh_pct: 0.0
+      seed: 0                  # 噪声随机种子（固定 => 结果可复现）
+      domain_check: "off"      # off 静默钳位 / warn 每类告警一次 / error 直接抛错
       ai_enabled: 1            # 1 = AI 使能；0 = 不输出
       eco_level: 1
       verbose: true
@@ -82,6 +92,11 @@ blocks:
       countdown_hours: countdown_hours
       planned_cost_yuan: planned_cost_yuan
       fastest_hours: fastest_hours
+      k_loss_valid_steps: k_loss_valid_steps
+      k_loss_skip_steps: k_loss_skip_steps
+      dp_calls: dp_calls
+      dp_fail_steps: dp_fail_steps
+      domain_warnings: domain_warnings
     initial_outputs:
       freq_Hz: "state:current_freq"
 
@@ -101,6 +116,11 @@ columns:
   countdown_h: algo.countdown_hours
   planned_cost_yuan: algo.planned_cost_yuan
   fastest_h: algo.fastest_hours
+  k_loss_valid_steps: algo.k_loss_valid_steps
+  k_loss_skip_steps: algo.k_loss_skip_steps
+  dp_calls: algo.dp_calls
+  dp_fail_steps: algo.dp_fail_steps
+  domain_warnings: algo.domain_warnings
   Q_HP_W: plant.Q_HP_W
   Q_HP_kW: "Q_HP_W/1000"
   Power_HP_W: plant.Power_HP_W

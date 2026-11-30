@@ -167,6 +167,100 @@ def test_aipump_mil_smoke():
     assert (warmup["freq_Hz"] == params["freq_max"]).all()
     assert df["k_loss"].iloc[-1] > 0.0
     assert "AIpump" in output
+    # 新增的标定/DP 计数器可被结果列引用
+    for col in ("k_loss_valid_steps", "k_loss_skip_steps", "dp_calls",
+                "dp_fail_steps", "domain_warnings"):
+        assert col in df.columns, col
+        assert (df[col] >= 0.0).all(), col
+
+
+def _make_controller(**kwargs):
+    from algorithms.aipump_controller import AIPumpController
+
+    params = dict(target_temp=28.0, ramp_h=6.0, warmup_min=60.0,
+                  freq_min=27.0, freq_max=90.0, verbose=False,
+                  weather_csv=os.path.join(ROOT, "data", "weather_aipump.csv"),
+                  price_csv=os.path.join(ROOT, "data", "price_sample.csv"))
+    params.update(kwargs)
+    ctrl = AIPumpController(**params)
+    ctrl.reset()
+    return ctrl
+
+
+def test_aipump_forecast_separation():
+    """预报源与实际源分离：规划用预报值，采样/降级用实测值"""
+    import csv
+    import tempfile
+
+    src = os.path.join(ROOT, "data", "weather_aipump.csv")
+    with open(src, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False,
+                                      newline="", encoding="utf-8")
+    try:
+        writer = csv.DictWriter(tmp, fieldnames=list(rows[0]))
+        writer.writeheader()
+        for row in rows:
+            row = dict(row)
+            row["Tamb_db_C"] = "%.4f" % (float(row["Tamb_db_C"]) + 2.0)
+            writer.writerow(row)
+        tmp.close()
+
+        ctrl = _make_controller(forecast_csv=tmp.name)
+        actual = ctrl._weather_at(0.0)["t_env"]
+        forecast = ctrl._forecast_at(0.0)["t_env"]
+        assert abs(forecast - actual - 2.0) < 1e-6, (actual, forecast)
+        # 未给 forecast_csv 时与实测同源
+        ctrl_same = _make_controller()
+        assert abs(ctrl_same._forecast_at(0.0)["t_env"]
+                   - ctrl_same._weather_at(0.0)["t_env"]) < 1e-9
+    finally:
+        os.unlink(tmp.name)
+
+
+def test_aipump_noise_reproducible():
+    """噪声/量化注入固定种子后逐位可复现，且确实改变了算法看到的量"""
+    def samples(**kwargs):
+        ctrl = _make_controller(**kwargs)
+        for k in range(5):
+            ctrl.step(k * 3600.0, {"Tamb_db": 21.0, "RH": 70.0, "Twat_in": 24.2})
+        return [(s["t_water"], s["t_env"]) for s in ctrl._samples]
+
+    noisy = dict(noise_twat_c=0.05, noise_tamb_c=0.2, quantize_twat_c=0.01)
+    first = samples(seed=1234, **noisy)
+    second = samples(seed=1234, **noisy)
+    assert first == second, "同种子两次运行不一致"
+
+    other = samples(seed=4321, **noisy)
+    assert other != first, "不同种子应产生不同的观测量"
+
+    clean = samples()
+    assert all(abs(tw - 24.2) < 1e-12 and abs(ta - 21.0) < 1e-12
+               for tw, ta in clean), "默认无噪声时应原样透传"
+
+
+def test_aipump_domain_check():
+    """domain_check: warn 只告警一次 / error 直接抛错 / off 不告警"""
+    inputs = {"Tamb_db": 15.0, "RH": 70.0, "Twat_in": 24.0}
+
+    ctrl = _make_controller(domain_check="warn")
+    ctrl.step(0.0, inputs)
+    first = ctrl.domain_warnings
+    ctrl.step(3600.0, inputs)
+    assert first >= 1 and ctrl.domain_warnings == first, (first, ctrl.domain_warnings)
+
+    ctrl_off = _make_controller(domain_check="off")
+    ctrl_off.step(0.0, inputs)
+    assert ctrl_off.domain_warnings == 0
+
+    ctrl_err = _make_controller(domain_check="error")
+    try:
+        ctrl_err.step(0.0, inputs)
+    except ValueError as exc:
+        assert "超出制热表域" in str(exc), exc
+    else:
+        raise AssertionError("domain_check=error 在域外工况未抛错")
 
 
 TESTS = [
@@ -180,6 +274,9 @@ TESTS = [
     test_unit_scale_and_offset,
     test_missing_state_reports_clearly,
     test_aipump_mil_smoke,
+    test_aipump_forecast_separation,
+    test_aipump_noise_reproducible,
+    test_aipump_domain_check,
 ]
 
 

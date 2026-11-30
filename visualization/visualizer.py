@@ -19,16 +19,24 @@ class Visualizer:
         plt.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei', 'Arial Unicode MS', 'DejaVu Sans']
         plt.rcParams['axes.unicode_minus'] = False
 
-    def plot_results(self, df: pd.DataFrame, filename: str = "simulation_plot.png", show: bool = False):
+    def plot_results(self, df: pd.DataFrame, filename: str = "simulation_plot.png",
+                     show: bool = False, extra_panels: list = None):
         """
         绘制并保存联合仿真的多物理量时序曲线
+
+        :param extra_panels: 追加子图，每项形如
+            {"ylabel": "k_loss", "series": [(列名, 图例, 颜色, 线型)],
+             "twin": {"ylabel": "AI 状态", "series": [...], "ylim": (0, 3.5)},
+             "hlines": [(y, 颜色, 说明)]}
+            默认不追加，因此不影响原有 4/5 子图的输出。
         """
         if df.empty:
             print("警告: 仿真结果为空，跳过绘图")
             return
 
+        extras = list(extra_panels or [])
         has_power = "Power_HP_kW" in df.columns and "COP" in df.columns
-        nrows = 5 if has_power else 4
+        nrows = (5 if has_power else 4) + len(extras)
         fig, axes = plt.subplots(nrows, 1, figsize=(12, 3.0 * nrows), sharex=True)
         time_x = df["time_s"]
         # 如果时长大于2小时，采用小时作为横轴显示
@@ -106,9 +114,44 @@ class Visualizer:
         ax_err.plot(x_data, df["temp_error_C"], label="温差 (Tset - Twat)", color="#8c564b", linewidth=1.5)
         ax_err.axhline(0, color="gray", linestyle="-", alpha=0.5)
         ax_err.set_ylabel("温差误差 (℃)", fontsize=11)
-        ax_err.set_xlabel(x_label, fontsize=11)
         ax_err.grid(True, linestyle="--", alpha=0.6)
         ax_err.legend(loc="upper right", framealpha=0.9)
+
+        # -------------------------------------------------------------
+        # 追加子图（如算法内部量：k_loss、AI 状态）
+        # -------------------------------------------------------------
+        last_ax = ax_err
+        for i, spec in enumerate(extras):
+            ax = axes[error_ax_index + 1 + i]
+            for column, label, color, style in spec.get("series", []):
+                if column in df.columns:
+                    ax.plot(x_data, df[column], label=label, color=color,
+                            linestyle=style, linewidth=1.6)
+            for value, color, label in spec.get("hlines", []):
+                ax.axhline(value, color=color, linestyle=":", alpha=0.7, label=label)
+            ax.set_ylabel(spec.get("ylabel", ""), fontsize=11)
+            ax.grid(True, linestyle="--", alpha=0.6)
+
+            twin = spec.get("twin")
+            handles, labels = ax.get_legend_handles_labels()
+            if twin:
+                ax_t = ax.twinx()
+                for column, label, color, style in twin.get("series", []):
+                    if column in df.columns:
+                        ax_t.step(x_data, df[column], label=label, color=color,
+                                  linestyle=style, linewidth=1.2, alpha=0.85)
+                if twin.get("ylim"):
+                    ax_t.set_ylim(*twin["ylim"])
+                ax_t.set_ylabel(twin.get("ylabel", ""), fontsize=11, color=twin.get("color", "gray"))
+                ax_t.tick_params(axis="y", labelcolor=twin.get("color", "gray"))
+                lines_t, labels_t = ax_t.get_legend_handles_labels()
+                handles += lines_t
+                labels += labels_t
+            if handles:
+                ax.legend(handles, labels, loc="best", framealpha=0.9, fontsize=9)
+            last_ax = ax
+
+        last_ax.set_xlabel(x_label, fontsize=11)
 
         plt.tight_layout()
         save_path = os.path.join(self.output_dir, filename)

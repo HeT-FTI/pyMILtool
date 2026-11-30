@@ -129,12 +129,22 @@ class AIPumpController:
         strict: bool = False,
         reached_deadband: float = 0.2,
         reached_latch: bool = False,
+        smooth_alpha: Optional[float] = None,
         weather_csv: str = "",
+        forecast_csv: str = "",
         price_csv: str = "",
         price_profile: Optional[List[float]] = None,
         default_price: float = 0.6,
         default_wind_ms: float = 1.0,
         default_rain_mm_h: float = 0.0,
+        noise_twat_c: float = 0.0,
+        noise_tamb_c: float = 0.0,
+        noise_rh_pct: float = 0.0,
+        quantize_twat_c: float = 0.0,
+        quantize_tamb_c: float = 0.0,
+        quantize_rh_pct: float = 0.0,
+        seed: int = 0,
+        domain_check: str = "off",
         ai_enabled: int = 1,
         eco_level: int = 1,
         verbose: bool = False,
@@ -191,6 +201,9 @@ class AIPumpController:
             raise ValueError("ai_enabled 只能为 0（无 AI）或 1（AI 使能）")
         if self.reached_deadband < 0.0:
             raise ValueError("reached_deadband 不能为负数")
+        self.smooth_alpha = (None if smooth_alpha is None else float(smooth_alpha))
+        if self.smooth_alpha is not None and not (0.0 <= self.smooth_alpha <= 1.0):
+            raise ValueError("smooth_alpha 必须在 [0, 1] 内（None = 用 AIpump 默认 0.6）")
 
         # AIpump 的 DP 用模块常量 CONTROL_STEP_S；这里同步成 YAML 的控制步长。
         self._ctrl.CONTROL_STEP_S = self.control_step_s
@@ -212,6 +225,7 @@ class AIPumpController:
 
         # ---- 气象/电价预报数据源 ----
         self._weather_path = _resolve(weather_csv)
+        self._forecast_path = _resolve(forecast_csv) or self._weather_path
         self._price_path = _resolve(price_csv)
         self._price_daily: Optional[List[float]] = None
         self._price_times: Optional[np.ndarray] = None
@@ -219,14 +233,47 @@ class AIPumpController:
         self._default_price = float(default_price)
         self._default_wind = float(default_wind_ms)
         self._default_rain = float(default_rain_mm_h)
+
         self._w_times: Optional[np.ndarray] = None
         self._w_db: Optional[np.ndarray] = None
         self._w_rh: Optional[np.ndarray] = None
         self._w_wind: Optional[np.ndarray] = None
         self._w_rain: Optional[np.ndarray] = None
         self._w_solar: Optional[np.ndarray] = None
-        self._load_weather()
+        self._f_times: Optional[np.ndarray] = None
+        self._f_db: Optional[np.ndarray] = None
+        self._f_rh: Optional[np.ndarray] = None
+        self._f_wind: Optional[np.ndarray] = None
+        self._f_rain: Optional[np.ndarray] = None
+        self._f_solar: Optional[np.ndarray] = None
+
+        series = self._load_weather_series(self._weather_path, "实际工况")
+        if series is not None:
+            (self._w_times, self._w_db, self._w_rh,
+             self._w_wind, self._w_rain, self._w_solar) = series
+        if self._forecast_path != self._weather_path:
+            series = self._load_weather_series(self._forecast_path, "预报工况")
+        if series is not None:
+            (self._f_times, self._f_db, self._f_rh,
+             self._f_wind, self._f_rain, self._f_solar) = series
         self._load_price(price_profile)
+
+        # ---- 传感器噪声/量化与工况域校验（MIL 测试能力，默认关闭） ----
+        self.noise_twat = float(noise_twat_c)
+        self.noise_tamb = float(noise_tamb_c)
+        self.noise_rh = float(noise_rh_pct)
+        self.quant_twat = float(quantize_twat_c)
+        self.quant_tamb = float(quantize_tamb_c)
+        self.quant_rh = float(quantize_rh_pct)
+        if min(self.noise_twat, self.noise_tamb, self.noise_rh,
+               self.quant_twat, self.quant_tamb, self.quant_rh) < 0.0:
+            raise ValueError("noise_*/quantize_* 不能为负数")
+        self.seed = int(seed)
+        self.domain_check = str(domain_check).strip().lower()
+        if self.domain_check not in ("off", "warn", "error"):
+            raise ValueError(
+                f"domain_check 只能为 off / warn / error，当前为 {domain_check!r}"
+            )
 
         # ---- 跨周期状态（reset() 统一复位） ----
         self.current_freq = self.freq_init
@@ -243,35 +290,37 @@ class AIPumpController:
     # ------------------------------------------------------------------
     # 数据源
     # ------------------------------------------------------------------
-    def _load_weather(self) -> None:
-        if self._weather_path is None:
-            return
-        df = pd.read_csv(self._weather_path)
+    @staticmethod
+    def _load_weather_series(path: Optional[Path], title: str):
+        """读一条气象时序 CSV，返回 (times, db, rh, wind, rain, solar)。
+
+        缺列用 None 占位（对应通道回落默认值）；RH 兼容 0~1 与 0~100 两种写法。
+        """
+        if path is None:
+            return None
+        df = pd.read_csv(path)
         time_col = _find_column(list(df.columns), "time", "time_s", "sec", "t")
         db_col = _find_column(list(df.columns), "Tamb_db_C", "t_env", "db", "dry")
         if time_col is None or db_col is None:
-            raise ValueError(
-                f"气象预报 CSV 需要时间列与干球温度列: {self._weather_path}"
-            )
+            raise ValueError(f"{title} CSV 需要时间列与干球温度列: {path}")
         rh_col = _find_column(list(df.columns), "RH", "humidity")
         wind_col = _find_column(list(df.columns), "wind_ms", "wind")
         rain_col = _find_column(list(df.columns), "rain_mm_h", "rain")
         solar_col = _find_column(list(df.columns), "solar_w_m2", "solar")
 
         df = df.sort_values(time_col)
-        self._w_times = df[time_col].to_numpy(dtype=float)
-        self._w_db = df[db_col].to_numpy(dtype=float)
+        times = df[time_col].to_numpy(dtype=float)
+        db = df[db_col].to_numpy(dtype=float)
+        rh = None
         if rh_col is not None:
             rh = df[rh_col].to_numpy(dtype=float)
             if np.nanmax(rh) <= 1.5:          # 兼容 0~1 写法
                 rh = rh * 100.0
-            self._w_rh = np.clip(rh, 0.0, 100.0)
-        self._w_wind = (df[wind_col].to_numpy(dtype=float)
-                        if wind_col is not None else None)
-        self._w_rain = (df[rain_col].to_numpy(dtype=float)
-                        if rain_col is not None else None)
-        self._w_solar = (df[solar_col].to_numpy(dtype=float)
-                         if solar_col is not None else None)
+            rh = np.clip(rh, 0.0, 100.0)
+        wind = df[wind_col].to_numpy(dtype=float) if wind_col is not None else None
+        rain = df[rain_col].to_numpy(dtype=float) if rain_col is not None else None
+        solar = df[solar_col].to_numpy(dtype=float) if solar_col is not None else None
+        return times, db, rh, wind, rain, solar
 
     def _load_price(self, price_profile: Optional[List[float]]) -> None:
         if self._price_path is not None:
@@ -325,6 +374,15 @@ class AIPumpController:
         self._last_tamb = 25.0
         self._last_rh = 70.0
 
+        # 固定种子 => 同一配置两次运行逐位一致
+        self._rng = np.random.default_rng(self.seed)
+        self._domains_warned = set()
+        self.domain_warnings = 0
+        self.k_loss_valid_steps = 0
+        self.k_loss_skip_steps = 0
+        self.dp_calls = 0
+        self.dp_fail_steps = 0
+
     # ------------------------------------------------------------------
     # 单步
     # ------------------------------------------------------------------
@@ -340,6 +398,11 @@ class AIPumpController:
         tamb = float(inputs["Tamb_db"])
         rh_pct = float(inputs["RH"])
         twat = float(inputs["Twat_in"])
+
+        self._check_domain(tamb, rh_pct, twat)
+        tamb = self._measure(tamb, self.noise_tamb, self.quant_tamb)
+        rh_pct = self._measure(rh_pct, self.noise_rh, self.quant_rh)
+        twat = self._measure(twat, self.noise_twat, self.quant_twat)
         self._last_tamb = tamb
         self._last_rh = rh_pct
 
@@ -406,7 +469,8 @@ class AIPumpController:
         self.planned_cost_yuan = float(plan.get("planned_cost_yuan", 0.0))
 
         optimal = float(plan["first_frequency_hz"])
-        alpha = float(self._ctrl.COMMAND_SMOOTH_ALPHA)
+        alpha = (self._ctrl.COMMAND_SMOOTH_ALPHA
+                 if self.smooth_alpha is None else self.smooth_alpha)
         mixed = alpha * optimal + (1.0 - alpha) * self.current_freq
         freq = float(round(mixed))
         freq = min(max(freq, self.freq_min), self.freq_max)
@@ -419,6 +483,41 @@ class AIPumpController:
                 f"倒计时={self.countdown_hours:.0f}h"
             )
         return self._emit(freq)
+
+    # ------------------------------------------------------------------
+    def _check_domain(self, tamb: float, rh_pct: float, twat: float) -> None:
+        """按 AIpump 制热表域校验输入（对应 link.check_data 的量程）。
+
+        off  : 不检查，沿用原程序的静默钳位行为；
+        warn : 每类量只告警一次（MIL 报告用）；
+        error: 直接抛错，等价于原程序的 fail-fast。
+        """
+        if self.domain_check == "off":
+            return
+        link = self._ctrl.link
+        checks = (
+            ("环境温度", tamb, link.TABLE_T_ENV_LO, link.TABLE_T_ENV_HI, "C"),
+            ("相对湿度", rh_pct / 100.0, link.TABLE_RH_LO, link.TABLE_RH_HI, ""),
+            ("水温", twat, link.TABLE_T_WATER_LO, link.TABLE_T_WATER_HI, "C"),
+        )
+        for name, value, lo, hi, unit in checks:
+            if lo <= value <= hi or name in self._domains_warned:
+                continue
+            msg = (f"{name} {value:.3f}{unit} 超出制热表域 "
+                   f"[{lo:g}, {hi:g}]{unit}，制热量会被钳位高估")
+            if self.domain_check == "error":
+                raise ValueError(f"[AIpump] {msg}")
+            self._domains_warned.add(name)
+            self.domain_warnings += 1
+            self._log(msg)
+
+    def _measure(self, value: float, sigma: float, step: float) -> float:
+        """模拟传感器：先加白噪声再量化。两参数都为 0 时原样返回。"""
+        if sigma > 0.0:
+            value += float(self._rng.normal(0.0, sigma))
+        if step > 0.0:
+            value = round(value / step) * step
+        return float(value)
 
     # ------------------------------------------------------------------
     def _emit(self, freq: float, reason: str = "") -> Dict[str, float]:
@@ -450,24 +549,29 @@ class AIPumpController:
             self._samples, t, self._ctrl.CALIBRATION_WINDOW_H
         )
         if len(window) < 2:
+            self.k_loss_skip_steps += 1
             return
         # 停机区间没有制热量，能量平衡不适用；等下一个有频率的区间再标定。
         if any(sample["freq"] <= 0.0 for sample in window[1:]):
+            self.k_loss_skip_steps += 1
             return
         # 低频运行时 1 h 温升可能小于 AIpump 的标定门限；此时跳过而不是终止，
         # 沿用上一次的 k_loss（AIpump 原程序在这里会 fail-fast）。
         rise = window[-1]["t_water"] - window[0]["t_water"]
         if abs(rise) < self._ctrl.CALIBRATION_MIN_RISE_C:
+            self.k_loss_skip_steps += 1
             return
         try:
             info = self._ctrl.estimate_k_loss(window, self._settings, self.k_loss)
             self.k_loss = float(info["k"])
+            self.k_loss_valid_steps += 1
             if self.verbose:
                 self._log(
                     f"k_loss 标定: {info['n']} 个采样/{info['span_h']:.2f}h, "
                     f"k_raw={info['k_raw']:.3f}, 采用 {self.k_loss:.3f}"
                 )
         except Exception as exc:                     # noqa: BLE001 - MIL 下需继续推进
+            self.k_loss_skip_steps += 1
             if self.strict:
                 raise
             self._log(f"k_loss 标定失败，沿用 {self.k_loss:.3f}: {exc}")
@@ -475,18 +579,21 @@ class AIPumpController:
     def _plan(self, t: float, twat: float) -> Optional[Dict[str, Any]]:
         forecast = self._forecast(t)
         prices, anchor = self._prices(t)
+        self.dp_calls += 1
         try:
             plan = self._ctrl.plan_frequencies(
                 twat, t, self.elapsed_hours, self._settings,
                 prices, anchor, forecast, self.k_loss,
             )
         except Exception as exc:                     # noqa: BLE001 - MIL 下需继续推进
+            self.dp_fail_steps += 1
             if self.strict:
                 raise
             self._log(f"DP 规划失败: {exc}")
             return None
 
         if not plan.get("ok"):
+            self.dp_fail_steps += 1
             self.fastest_hours = float(plan.get("fastest_hours", 0.0))
             self.full_power_end_temp = float(plan.get("full_power_end_temp", twat))
             self._update_countdown(plan.get("countdown_hours", 0))
@@ -507,27 +614,38 @@ class AIPumpController:
         self.countdown_hours = float(self._countdown_h)
 
     # ------------------------------------------------------------------
-    # 预报
+    # 工况：实际值（测量/采样用）与预报值（规划用）分离
     # ------------------------------------------------------------------
-    def _weather_at(self, ts: float) -> Dict[str, float]:
-        if self._w_times is None:
+    def _series_at(self, ts: float, times, db, rh, wind, rain,
+                   solar) -> Dict[str, float]:
+        if times is None:
             return {"t_env": self._last_tamb,
                     "rh": self._last_rh / 100.0,
                     "wind_ms": self._default_wind,
                     "rain_mm_h": self._default_rain,
                     "solar_w_m2": 0.0}
-        rh = (float(np.interp(ts, self._w_times, self._w_rh)) / 100.0
-              if self._w_rh is not None else self._last_rh / 100.0)
+        rh_frac = (float(np.interp(ts, times, rh)) / 100.0
+                   if rh is not None else self._last_rh / 100.0)
         return {
-            "t_env": float(np.interp(ts, self._w_times, self._w_db)),
-            "rh": float(np.clip(rh, 0.0, 1.0)),
-            "wind_ms": (float(np.interp(ts, self._w_times, self._w_wind))
-                        if self._w_wind is not None else self._default_wind),
-            "rain_mm_h": (float(np.interp(ts, self._w_times, self._w_rain))
-                          if self._w_rain is not None else self._default_rain),
-            "solar_w_m2": (float(np.interp(ts, self._w_times, self._w_solar))
-                           if self._w_solar is not None else 0.0),
+            "t_env": float(np.interp(ts, times, db)),
+            "rh": float(np.clip(rh_frac, 0.0, 1.0)),
+            "wind_ms": (float(np.interp(ts, times, wind))
+                        if wind is not None else self._default_wind),
+            "rain_mm_h": (float(np.interp(ts, times, rain))
+                          if rain is not None else self._default_rain),
+            "solar_w_m2": (float(np.interp(ts, times, solar))
+                           if solar is not None else 0.0),
         }
+
+    def _weather_at(self, ts: float) -> Dict[str, float]:
+        """实际工况（对应现场传感器/气象源）。"""
+        return self._series_at(ts, self._w_times, self._w_db, self._w_rh,
+                               self._w_wind, self._w_rain, self._w_solar)
+
+    def _forecast_at(self, ts: float) -> Dict[str, float]:
+        """预报工况（对应 1348~1467 的气象预报）。缺省与实测同源。"""
+        return self._series_at(ts, self._f_times, self._f_db, self._f_rh,
+                               self._f_wind, self._f_rain, self._f_solar)
 
     def _wind_rain_at(self, ts: float) -> tuple:
         env = self._weather_at(ts)
@@ -537,7 +655,7 @@ class AIPumpController:
         slot = int(self._ctrl.link.FC_SLOT_S)
         n = int(self._ctrl.link.N_FC)
         anchor = (int(ts) // slot) * slot
-        points = [self._weather_at(anchor + i * slot) for i in range(n)]
+        points = [self._forecast_at(anchor + i * slot) for i in range(n)]
         return {
             "anchor": anchor,
             "t_env": [p["t_env"] for p in points],

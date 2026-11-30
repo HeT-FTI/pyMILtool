@@ -248,14 +248,47 @@ algo:
     calibrate: true
 ```
 
-MIL 相关的两个开关：
+MIL 相关的开关（`blocks.algo.params`）：
 
-* `strict`：默认 `false`。低频运行时 1 h 温升可能小于 AIpump 的标定门限
-  （0.1 ℃），或 DP 判定不可行；MIL 中打印警告并沿用上次 `k_loss`/停机，
-  保证联合仿真继续。设为 `true` 则完全复现 AIpump 的 fail-fast。
-* `reached_latch` / `reached_deadband`：AIpump 原程序到温后退出、由主控接管。
-  MIL 中没有主控，默认到温后输出 0，水温跌破「目标 - 回差（0.2 ℃）」后重新
-  进入规划，形成恒温循环；`reached_latch: true` 可改成到温即永久退出。
+| 参数 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `strict` | `false` | `false` 时标定/规划失败只告警并继续（MIL 需要跑完）；`true` 复现 AIpump 的 fail-fast |
+| `reached_latch` | `false` | `true` 复现"到温即退出"；`false` 按回差重新进入规划 |
+| `reached_deadband` | `0.2` | 到温后重新加热的回差 (℃) |
+| `smooth_alpha` | `null` | 频率平滑系数；`null` = 用 AIpump 默认 0.6 |
+| `forecast_csv` | `""` | 规划用预报源；空 = 与 `weather_csv` 同源（完美预报） |
+| `noise_twat_c` / `noise_tamb_c` / `noise_rh_pct` | `0` | 传感器白噪声标准差（只作用于算法输入，不写回 FMU） |
+| `quantize_twat_c` / `quantize_tamb_c` / `quantize_rh_pct` | `0` | 传感器量化步长 |
+| `seed` | `0` | 噪声种子，固定即可逐位复现 |
+| `domain_check` | `off` | `off` 静默钳位（原程序行为）/ `warn` 每类工况只告警一次 / `error` 直接抛错 |
+
+`domain_check` 的量程取自 AIpump 的制热表轴（环温 20~40 ℃、RH 0.5~0.9、
+水温 15~35 ℃）。这几项默认关闭，因此默认行为与接入时完全一致。
+
+### 5.7 批量用例执行
+
+`tests/run_aipump_sweep.py` 按测试计划派生用例，逐个跑 Block 引擎并汇总指标
+（不改仓库里的两份 YAML）：
+
+```bash
+python tests/run_aipump_sweep.py                 # 全部用例，6 进程并行
+python tests/run_aipump_sweep.py --only n1,w3    # 指定用例
+python tests/run_aipump_sweep.py --probes-only    # 只跑 P0 参数辨识/一致性探针
+python tests/run_aipump_sweep.py --keep-csv n1    # 额外保留逐点 CSV
+```
+
+产物在 `results/sweep/`：`summary.csv`（汇总指标，唯一入 git）、`probes.json`、
+以及每用例的 `config.yaml` / `metrics.json` / `run.log` / `simulation_plot.png`
+/ `results_hourly.csv`（1 h 抽稀，约 30 KB，便于重绘）。
+
+- 加 `--plot` 会在每个用例目录输出 `simulation_plot.png`（标准 5 屏：水温跟踪、
+  频率、制热量、功率与 COP、温差误差；AIpump 用例再追加「k_loss + AI 状态」
+  与「计划电费 + 倒计时」两屏）。
+- 逐点 CSV 约 20 MB/用例，默认只保留少量关键用例；`results_hourly.csv` 始终输出。
+
+本轮 61 个用例的结论、失效清单与整改优先级见
+[`AIpump_MIL_Test_Report.md`](./AIpump_MIL_Test_Report.md)，用例设计见
+[`AIpump_MIL_Test_Plan.md`](./AIpump_MIL_Test_Plan.md)。
 
 运行结果（`results/aipump/`，5 天 × 5 s）：
 
