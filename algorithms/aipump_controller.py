@@ -33,7 +33,46 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+def _find_project_root() -> Path:
+    """定位含 ``AIpump/`` 的工程/资源根目录。
+
+    兼容两种位置：``algorithms/aipump_controller.py``（源码运行或打包内置），
+    以及被 GUI 单独上传到 ``imports/<id>/`` 下的副本。后者需要向上、向
+    ``sys._MEIPASS`` 与引擎 ``core`` 包所在目录回退查找。
+    """
+    here = Path(__file__).resolve()
+    parents = list(here.parents)
+    candidates: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass))
+    candidates.extend(parents[1:4])
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent)
+    try:
+        import core  # noqa: F401  引擎包所在目录即工程/资源根目录
+        core_file = getattr(core, "__file__", None)
+        if core_file:
+            candidates.append(Path(core_file).resolve().parents[1])
+    except Exception:
+        pass
+    candidates.append(Path.cwd())
+
+    seen = set()
+    for root in candidates:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if (resolved / "AIpump" / "control.py").is_file():
+            return resolved
+    return here.parents[1]
+
+
+_PROJECT_ROOT = _find_project_root()
 _AIPUMP_DIR = _PROJECT_ROOT / "AIpump"
 _FLAT_MODULES = ("link", "pool", "pump", "sim")
 

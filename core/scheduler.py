@@ -121,6 +121,8 @@ class Scheduler:
         return FmuBlock(name, spec, self.step_size)
 
     def _build_python_block(self, name: str, spec: Dict[str, Any]) -> Block:
+        if spec.get("path"):
+            spec = dict(spec, path=self.cfg.path(spec["path"]))
         return PythonBlock(name, spec, self.step_size)
 
     def _resolve_order(self) -> List[str]:

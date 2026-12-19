@@ -38,7 +38,9 @@ flowchart LR
 
 ```
 pymil_blocks/
-├── main.py                       # 入口：读 YAML -> 建图 -> 仿真 -> 输出
+├── main.py                       # 命令行入口：读 YAML -> 建图 -> 仿真 -> 输出
+├── gui_app.py                    # GUI 入口：本地 Web 服务 + 打开浏览器
+├── pyMILtool.spec                # PyInstaller 打包配置（免安装 exe）
 ├── config/
 │   ├── simulation_config.yaml    # PID 基线配置
 │   └── simulation_config_aipump.yaml  # AIpump AI 算法 MIL 配置
@@ -53,6 +55,12 @@ pymil_blocks/
 │       ├── base.py               # Block 协议
 │       ├── fmu_block.py          # FMU 节点
 │       └── python_block.py       # Python 算法节点（签名自适应）
+├── gui/                          # 图形界面（本地 Web GUI）
+│   ├── server.py                 # 标准库 HTTP 服务 + JSON API
+│   ├── auto_wire.py              # FMU/Python 接口识别、自动接线、配置生成
+│   ├── sim_runner.py             # 后台仿真任务（进度/日志/CSV/曲线/指标）
+│   ├── app_paths.py              # 源码/打包两种运行路径的只读资源与工作区
+│   └── static/                   # 前端页面（index.html / app.js / style.css）
 ├── AIpump/                       # 热泵泳池 AI 算法原始实现
 │   ├── control.py                # 预热 / k_loss 标定 / 反向 DP / 下发编排
 │   ├── pump.py                   # 制热/耗电四维表
@@ -65,12 +73,14 @@ pymil_blocks/
 │   ├── example_ratio.py          # 同事风格算法示例（字典签名 + 返回 dict）
 │   └── aipump_controller.py      # AIpump -> PythonBlock 适配器
 ├── visualization/visualizer.py   # 曲线与指标
-├── tests/smoke_test.py           # 框架自检（10 项，含 AIpump MIL 冒烟）
+├── tests/
+│   ├── smoke_test.py             # 框架自检（含 AIpump MIL 冒烟）
+│   └── test_gui.py               # GUI 接口识别、配置生成与 HTTP 服务测试
 ├── data/
 │   ├── weather_sample.csv        # PID 基线工况
 │   ├── weather_aipump.csv        # AIpump MIL 工况（5 天，20~23℃）
 │   └── price_sample.csv          # 24 h 分时电价曲线
-└── results/                      # 输出目录
+└── results/                      # 命令行输出目录（GUI 输出在 results/gui/）
 ```
 
 物理模型 FMU 直接引用上级目录的 `../FMU_HP_Tank_RLF.fmu`（不复制二进制）。
@@ -83,7 +93,8 @@ pymil_blocks/
 ```bash
 cd pymil_blocks
 pip install -r requirements.txt
-python main.py                # 5 天闭环仿真，输出 results/*.csv 与 *.png
+python gui_app.py             # 推荐：启动图形界面（本地 Web），见第 4 节
+python main.py                # 命令行：5 天闭环仿真，输出 results/*.csv 与 *.png
 python main.py --config config/simulation_config_aipump.yaml
                               # AIpump AI 算法 + 同一 FMU 的 5 天 MIL
 python tests/smoke_test.py    # 框架自检
@@ -94,17 +105,90 @@ python tests/smoke_test.py    # 框架自检
 
 ---
 
-## 4. 配置说明
+## 4. GUI 联合仿真工作台（本地 Web）
+
+`gui_app.py` 启动一个只监听 `127.0.0.1` 的本地 HTTP 服务并自动打开浏览器，
+模型与数据都不离开本机。图形界面完成四件事：
+
+1. **导入模块**：被控对象支持 `.fmu`（FMI 2.0 Co-Simulation）或带 `step()` 的
+   `.py` 模型；控制器支持带 `step()` 的 `.py` 算法类。文件拖入或点击导入均可。
+   内置算法（如 `heatpump_pid.py`、`aipump_controller.py`）单独选中上传后也能
+   直接检测运行：上传副本放在 `imports/<id>/` 下，缺失的同目录相对依赖
+   （如 `from .base import ...`）会回退到内置 `algorithms/` 目录解析，
+   `AIpump/` 与 `data/` 按资源根目录定位，不依赖上传副本所在位置。
+2. **自动识别接口**：读 FMU 的 `modelDescription`，反射 Python 类的构造参数、
+   `step()` 入参/返回值（结合 AST 静态分析），自动拆出输入、输出、初始化参数与状态。
+3. **自动接线**：按变量名与领域同义词（温度/湿度/频率/目标等）自动把
+   「控制器输入 ← 工况/对象输出」「对象输入 ← 控制器输出/工况/常量」连起来，
+   每一行都可手动改接；并自动推导首步输出初值（`state:属性名` 或数值）。
+4. **运行与结果**：后台线程跑闭环仿真，实时回传进度、关键量与日志，
+   完成后给出 CSV、曲线 PNG、指标卡与配置 YAML，可一键下载。
+
+四个内置示例（PID 恒温、AIpump 智能控制、字典接口比例控制）对应
+`algorithms/` 下三个算法，点「快速开始」即可看到自动识别与映射效果。
+界面生成的最终配置字典与 `core.scheduler` 完全兼容（见 `gui/auto_wire.py`
+的 `build_run_config`），因此**换算法、换模型只改导入文件，不改引擎**。
+
+启动方式：
+
+```bash
+python gui_app.py                 # 默认 http://127.0.0.1:8765/
+python gui_app.py --port 9000     # 指定起始端口（被占用自动顺延）
+python gui_app.py --no-browser    # 只起服务，不自动开浏览器
+```
+
+页面右上角「退出程序」会停止本地服务；关闭页面本身不会结束服务。
+
+界面入口与关键文件：
+
+| 文件 | 职责 |
+| :--- | :--- |
+| `gui_app.py` | 入口：起服务、开浏览器、退出 |
+| `gui/server.py` | 标准库 HTTP 服务 + JSON API（上传/检测/运行/下载/退出） |
+| `gui/auto_wire.py` | FMU/Python 接口识别、自动接线、配置生成与覆盖项校验 |
+| `gui/sim_runner.py` | 后台仿真任务：进度、日志、CSV、曲线、指标 |
+| `gui/static/` | 前端页面（`index.html` / `app.js` / `style.css`） |
+
+---
+
+## 5. 打包免安装 exe
+
+用 PyInstaller 把图形界面打成免安装的单目录程序，双击即用、无需 Python 环境：
+
+```bash
+pip install pyinstaller
+pyinstaller pyMILtool.spec
+```
+
+产物在 `dist/pyMILtool/`，双击 `pyMILtool.exe` 即启动并自动打开浏览器。
+打包时会把内置 FMU（`FMU_HP_Tank_RLF.fmu`）、`algorithms/`、`AIpump/`、
+`data/`、`config/` 与前端静态资源一并放入只读资源区；用户导入的文件与
+仿真结果写在与 exe 同级的 `imports/`、`results/gui/` 下（不可写时回退到
+`%LOCALAPPDATA%\pyMILtool`）。
+
+几点说明：
+
+* 保留控制台窗口作为「宿主窗口」，显示访问地址与运行日志；**关闭该窗口即退出
+  本地服务**，也可在页面右上角点「退出程序」。
+* 打包只纳入 `fmpy` 的 FMI 核心子模块（`fmi1/fmi2/fmi3`、`model_description`、
+  `simulation`、`util`），排除了依赖 dash/plotly/PySide 的 `fmpy.gui/webapp` 与
+  仅在 `fmpy.util` 惰性引用的 `scipy`，单目录体积约 130 MB。
+* 若要改成单文件 exe（`--onefile`），在 `.spec` 里把 `COLLECT` 换成把
+  `a.binaries`、`a.datas` 并进 `EXE`，代价是启动变慢、首启需解压到临时目录。
+
+---
+
+## 6. 配置说明
 
 顶层只有五块：`simulation` / `weather` / `blocks` / `execution_order` / `columns`（+`output`）。
 
-### 4.1 Block 节点
+### 6.1 Block 节点
 
 | 字段 | 适用 | 说明 |
 | :--- | :--- | :--- |
 | `type` | 全部 | `fmu` 或 `python` |
 | `sample_time` | 全部 | 采样周期，必须是 `simulation.step_size` 的整数倍，否则自动对齐并打印 `[警告]` |
-| `inputs` | 全部 | 端口名 -> 信号（见 4.3） |
+| `inputs` | 全部 | 端口名 -> 信号（见 6.3） |
 | `outputs` | 全部 | `[端口]` 或 `{端口: 后端名字}`；端口名可被其它节点和结果列引用 |
 | `path` / `init` | fmu | `.fmu` 文件；`init` 在 `enterInitializationMode()` **之前**写入（初值/参数） |
 | `instance_name` | fmu | FMU 实例名，默认取节点名 |
@@ -112,13 +196,13 @@ python tests/smoke_test.py    # 框架自检
 | `state` | python | 只读状态映射 `{别名: 属性名}`，供结果列引用 |
 | `initial_outputs` | python | 首次计算前的输出初值：数值或 `"state:<属性名>"` |
 
-### 4.2 因果顺序
+### 6.2 因果顺序
 
 `execution_order` 必须列出所有节点且不重复。同一节拍内按此顺序推进；
 **引用排在自己后面的节点，等于使用该节点的上一周期值（零阶保持）**，
 启动时会打印 `[信息] ... 为后置引用`。这是控制闭环的天然因果，不做代数环求解。
 
-### 4.3 信号文法
+### 6.3 信号文法
 
 | 写法 | 含义 |
 | :--- | :--- |
@@ -128,7 +212,7 @@ python tests/smoke_test.py    # 框架自检
 | `plant.Twat_C` | 其它节点的输出端口或 `state` 别名 |
 | `{src: weather.RH, scale: 1.0, offset: 0.0}` | 带单位换算：`value * scale + offset`（RH 0~100 与 0~1、℃ 与 K 在此统一） |
 
-### 4.4 结果列 `columns`
+### 6.4 结果列 `columns`
 
 按声明顺序输出。值可以是信号，也可以是算式：
 可引用前面已算出的列和 `time`，可用 `safe_div(a, b)`（除零返回 0.0）、`min/max/abs/round`。
@@ -146,11 +230,11 @@ columns:
 
 ---
 
-## 5. 接入同事的算法（最常见场景）
+## 7. 接入同事的算法（最常见场景）
 
 只做两步：把 `.py` 放到 `algorithms/`，在 YAML 里把 `blocks.algo` 指过去。
 
-### 5.1 支持的四种 `step()` 写法
+### 7.1 支持的四种 `step()` 写法
 
 ```python
 def step(self, t, Tamb_db, RH, Twat_in) -> float   # 关键字形参（本项目 PID 用的是这种）
@@ -162,7 +246,7 @@ def step(self, inputs) -> dict                     # 不关心时间
 返回值可以是 `dict`（键名通过 `outputs` 映射）或单个数值（只有一个输出端口时）。
 形参与 YAML 声明不一致时会在**初始化阶段**直接报错，并列出实际形参名。
 
-### 5.2 示例：字典风格、无 `target_temp`、返回 dict
+### 7.2 示例：字典风格、无 `target_temp`、返回 dict
 
 `algorithms/example_ratio.py` 就是这种写法，配置只需：
 
@@ -179,7 +263,7 @@ def step(self, inputs) -> dict                     # 不关心时间
     initial_outputs: {freq_Hz: "state:current_freq"}
 ```
 
-### 5.3 三个容易踩的坑（框架已处理/已提示）
+### 7.3 三个容易踩的坑（框架已处理/已提示）
 
 1. **首步前的输出**：`plant` 在首步就要 `algo.freq_Hz`，而算法还没算过。
    用 `initial_outputs` 指定初值（如 `state:current_freq`，即 `reset()` 后的初始频率）。
@@ -188,7 +272,7 @@ def step(self, inputs) -> dict                     # 不关心时间
 3. **状态别名**：引擎不再强制算法叫 `target_temp` / `current_freq`，
    用 `state` 映射即可，结果列写 `algo.<别名>`。
 
-### 5.4 想直接用 FMU 承载算法？
+### 7.4 想直接用 FMU 承载算法？
 
 ```yaml
   algo:
@@ -202,11 +286,11 @@ def step(self, inputs) -> dict                     # 不关心时间
 端口存在性、可写性（input/output 因果）在初始化前校验，
 报错会直接列出 FMU 的实际变量清单。
 
-### 5.5 多算法对比
+### 7.5 多算法对比
 
 同一张图里放两个算法 + 两个被控对象，各自闭环，结果列分别取 `algo_a.freq_Hz`、`algo_b.freq_Hz` 即可。调度器天然支持，无需改代码。
 
-### 5.6 AIpump 热泵泳池 AI 算法（MIL 示例）
+### 7.6 AIpump 热泵泳池 AI 算法（MIL 示例）
 
 `AIpump/` 是热泵泳池的 AI 控制算法原始实现：输入环境温度、进水温度、气象
 预报与分时电价，经「满频预热 → 散热系数 `k_loss` 在线标定 → 反向 DP 规划」
@@ -277,7 +361,7 @@ MIL 相关的两个开关：
 
 ---
 
-## 6. 调度语义（与旧引擎等价）
+## 8. 调度语义（与旧引擎等价）
 
 | 语义 | 实现 |
 | :--- | :--- |
@@ -290,7 +374,7 @@ MIL 相关的两个开关：
 
 ---
 
-## 7. 校验与报错
+## 9. 校验与报错
 
 启动阶段即失败，不留到循环里：
 
@@ -303,7 +387,7 @@ MIL 相关的两个开关：
 
 ---
 
-## 8. 一致性验证
+## 10. 一致性验证
 
 改造前后用同一时程（24 h，17281 个数据点）逐列对比：
 
@@ -318,7 +402,7 @@ MIL 相关的两个开关：
 未知端口/错误 FMU 变量报错、字典风格算法接入、常数工况源、单位换算 `scale/offset`、
 `state` 别名写错时报错、AIpump 适配器 + FMU 短时程 MIL（共 10 项）。
 
-### 8.1 FMU 版本更新后的复验（2026-11-10）
+### 10.1 FMU 版本更新后的复验（2026-11-10）
 
 FMU 由 `FMU_HP_Tank_RLF.fmu` 更新（guid `368006b8…` → `ca2c7179…`）。接口名与因果未变，
 **配置无需任何改动**；`init`/`inputs`/`outputs` 声明的端口全部命中。
@@ -335,7 +419,7 @@ FMU 由 `FMU_HP_Tank_RLF.fmu` 更新（guid `368006b8…` → `ca2c7179…`）�
 
 结论：本次 FMU 更新为元数据修正 + 重新编译，物理行为未变，可平滑替换。
 
-### 8.2 输入接口改名（2026-11-10 第二次更新）
+### 10.2 输入接口改名（2026-11-10 第二次更新）
 
 FMU guid `ca2c7179…` → `05b11677…`，**唯一变化**是输入变量 `h_conv_in` 更名为 `UA_in`
 （整机换热系数；单位 `W/K`、初值 `20.0`、description `W/K` 均未变），
@@ -354,7 +438,7 @@ FMU guid `ca2c7179…` → `05b11677…`，**唯一变化**是输入变量 `h_co
 
 ---
 
-## 9. 后续扩展路线
+## 11. 后续扩展路线
 
 1. **进程外算法**：新增 `ProcessBlock`（stdin/stdout NDJSON 或本地 HTTP），
    复用 `PythonBlock` 的签名适配思路即可，解决同事算法的依赖冲突与崩溃隔离。

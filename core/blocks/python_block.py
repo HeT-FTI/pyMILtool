@@ -11,8 +11,13 @@ Python 算法 Block：把一个普通 Python 类接入仿真图
 YAML 负责三件事：传什么输入（inputs）、取什么输出（outputs）、
 暴露哪些只读状态量（state），因此换算法只需改配置。
 """
+import hashlib
 import importlib
+import importlib.util
 import inspect
+import os
+import sys
+import types
 from typing import Any, Callable, Dict, List, Optional
 
 from ..signals import parse_signal
@@ -41,11 +46,13 @@ class PythonBlock(Block):
             list(output_map) + list(state_map),
         )
 
-        for key in ("module", "class"):
-            if not spec.get(key):
-                raise KeyError(f"blocks.{name}.{key} 缺失：算法节点必须指定 module 与 class")
+        if not spec.get("class"):
+            raise KeyError(f"blocks.{name}.class 缺失：算法节点必须指定 class")
+        if not spec.get("module") and not spec.get("path"):
+            raise KeyError(f"blocks.{name} 缺少 module 或 path：算法节点必须指定模块名或 .py 文件路径")
 
-        self.module_name = str(spec["module"])
+        self.module_name = str(spec.get("module") or "")
+        self.file_path = str(spec["path"]) if spec.get("path") else None
         self.class_name = str(spec["class"])
         self.params: Dict[str, Any] = dict(spec.get("params") or {})
         self.output_map = output_map
@@ -59,7 +66,7 @@ class PythonBlock(Block):
 
     # ------------------------------------------------------------------
     def initialize(self, start_time: float, stop_time: float) -> None:
-        cls = _import_class(self.module_name, self.class_name, self.name)
+        cls = _import_class(self.module_name, self.class_name, self.name, self.file_path)
         self.obj = _construct(cls, self.params, self.name)
 
         if hasattr(self.obj, "reset"):
@@ -139,14 +146,103 @@ class PythonBlock(Block):
 # ----------------------------------------------------------------------
 # 反射与调用适配
 # ----------------------------------------------------------------------
-def _import_class(module_name: str, class_name: str, block_name: str) -> type:
+_LOADED_FILE_MODULES: Dict[str, types.ModuleType] = {}
+
+
+def _bundled_algorithms_dir() -> Optional[str]:
+    """内置 algorithms 目录（上传副本缺少同目录兄弟模块时的相对导入回退路径）。"""
+    candidates: List[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "algorithms"))
+    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    candidates.append(os.path.join(project_root, "algorithms"))
+    for cand in candidates:
+        if os.path.isdir(cand):
+            return cand
+    return None
+
+
+def load_module_from_path(file_path: str, cache: bool = True) -> types.ModuleType:
+    """
+    以独立命名空间加载工程外的 .py 文件。
+
+    文件所在目录会作为临时包的 __path__，因此单文件算法里的相对导入
+    (`from .base import ...`) 与同目录绝对导入都能在启动时正常解析；
+    若文件是被 GUI 单独上传到 imports/<id>/ 的副本、同目录缺少被依赖的
+    兄弟模块（如 heatpump_pid.py -> .base），则回退到内置 algorithms 目录查找。
+    """
+    path = os.path.abspath(file_path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"未找到 Python 模块文件: {path}")
+    if cache and path in _LOADED_FILE_MODULES:
+        return _LOADED_FILE_MODULES[path]
+
+    directory = os.path.dirname(path)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    digest = hashlib.sha1(path.lower().encode("utf-8")).hexdigest()[:12]
+    pkg_name = f"_pymil_user_pkg_{digest}"
+    mod_name = f"{pkg_name}.{stem if stem.isidentifier() else 'module'}"
+
+    bundled_dir = _bundled_algorithms_dir()
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        search_paths = [directory]
+        if bundled_dir and os.path.realpath(bundled_dir) != os.path.realpath(directory):
+            search_paths.append(bundled_dir)
+        pkg.__path__ = search_paths
+        pkg.__package__ = pkg_name
+        sys.modules[pkg_name] = pkg
+
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    if bundled_dir and bundled_dir not in sys.path:
+        sys.path.append(bundled_dir)
+
     try:
-        module = importlib.import_module(module_name)
-    except ImportError as exc:
-        raise ImportError(
-            f"[{block_name}] 无法导入模块 '{module_name}': {exc}；"
-            "module 需能从工程根目录导入（如 core.controller / algorithms.xxx）"
-        ) from exc
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"无法为 {path} 创建模块加载器")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
+        spec.loader.exec_module(module)
+    except ModuleNotFoundError as exc:
+        sys.modules.pop(mod_name, None)
+        missing = (exc.name or "").startswith(pkg_name + ".")
+        if missing:
+            dep = (exc.name or "").split(".", 1)[1] if "." in (exc.name or "") else exc.name
+            raise ImportError(
+                f"缺少依赖模块 '{dep}': 文件 {os.path.basename(path)} 使用了相对导入 "
+                f"from .{dep} import ...，但所在目录 {directory} 与内置 algorithms 目录中都没有 {dep}.py；"
+                f"请将 {dep}.py 与它放在同一目录，或改用单文件实现"
+            ) from exc
+        raise
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+
+    if cache:
+        _LOADED_FILE_MODULES[path] = module
+    return module
+
+
+def _import_class(module_name: str, class_name: str, block_name: str,
+                  file_path: Optional[str] = None) -> type:
+    if file_path:
+        try:
+            module = load_module_from_path(file_path)
+        except Exception as exc:
+            raise ImportError(
+                f"[{block_name}] 无法导入文件 '{file_path}': {type(exc).__name__}: {exc}"
+            ) from exc
+    else:
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError as exc:
+            raise ImportError(
+                f"[{block_name}] 无法导入模块 '{module_name}': {exc}；"
+                "module 需能从工程根目录导入（如 core.controller / algorithms.xxx）"
+            ) from exc
     cls = getattr(module, class_name, None)
     if cls is None:
         raise AttributeError(f"[{block_name}] 模块 '{module_name}' 中没有 '{class_name}'")

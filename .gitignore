@@ -3,3 +3,12 @@ __pycache__/
 
 # Dymola FMU 运行时会在当前目录写入该最终状态文件（每次仿真重新生成，非工程资产）
 dsfinal.txt
+
+# GUI 运行副产物（用户上传的文件与 GUI 仿真结果，不入库）
+imports/
+results/gui/
+
+# PyInstaller 打包产物
+build/
+dist/
+*.spec.bak
