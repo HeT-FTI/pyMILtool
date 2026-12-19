@@ -59,5 +59,16 @@ class Block(ABC):
         """读取只读状态量（用于结果列，如设定温度），默认无"""
         return {}
 
+    def raw_outputs(self) -> Dict[str, float]:
+        """读取当前输出端口值（不复制，调用方只读）；默认退化为 get_outputs()"""
+        return self.get_outputs()
+
+    def raw_state(self) -> Dict[str, float]:
+        """读取只读状态量（不复制，调用方只读）；默认退化为 get_state()"""
+        return self.get_state()
+
+    def on_step_done(self) -> None:
+        """每个采样周期推进后被调用，子类可在此失效缓存"""
+
     def terminate(self) -> None:
         """释放资源，默认无需处理"""

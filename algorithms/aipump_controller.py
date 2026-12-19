@@ -35,7 +35,7 @@ import pandas as pd
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _AIPUMP_DIR = _PROJECT_ROOT / "AIpump"
-_FLAT_MODULES = ("link", "pool", "pump", "sim")
+_FLAT_MODULES = ("link", "pool", "pool_installation", "pump", "sim")
 
 _CONTROL = None
 
@@ -147,6 +147,31 @@ class AIPumpController:
         domain_check: str = "off",
         ai_enabled: int = 1,
         eco_level: int = 1,
+        # ---- 散热模型: 五路天气 + 室内/室外 ----
+        loss_model: str = "m2",
+        m2_params: Optional[Dict[str, float]] = None,
+        installation: str = "auto",
+        room_offset_c: float = 5.0,
+        indoor_rh: float = 0.60,
+        wind_shelter: float = 1.0,
+        indoor_solar_fraction: float = 0.0,
+        t_wall_offset_k: float = 0.0,
+        solar_absorptivity: float = 0.90,
+        cloud_frac: float = 0.3,
+        t_soil_c: float = 20.0,
+        covered: int = 0,
+        # ---- k_loss 估计与决策保护 ----
+        calibration_mode: str = "window_ls",
+        calibration_policy: str = "keep_last",
+        calibration_window_h: float = 12.0,
+        feasibility_margin_c: float = 0.3,
+        infeasible_confirm_steps: int = 2,
+        capacity_check: str = "warn",
+        installation_min_confidence: float = 0.20,
+        installation_latch_h: float = 72.0,
+        installation_protect_h: float = 24.0,
+        calibration_min_dt_c: float = 0.02,
+        q_bias_max_frac: float = 0.20,
         verbose: bool = False,
     ):
         self._ctrl = _load_aipump_control()
@@ -205,12 +230,67 @@ class AIPumpController:
         if self.smooth_alpha is not None and not (0.0 <= self.smooth_alpha <= 1.0):
             raise ValueError("smooth_alpha 必须在 [0, 1] 内（None = 用 AIpump 默认 0.6）")
 
+        # ---- 散热模型/辨识参数校验 ----
+        self.loss_model = str(loss_model).strip().lower()
+        if self.loss_model not in ("m2", "legacy"):
+            raise ValueError("loss_model 只能为 m2 / legacy")
+        self.m2_params: Optional[Dict[str, Any]] = (
+            {str(k): float(v) for k, v in m2_params.items()}
+            if m2_params else None)
+        self.installation_mode = str(installation).strip().lower()
+        if self.installation_mode not in ("auto", "outdoor", "indoor"):
+            raise ValueError(
+                f"installation 只能为 auto / outdoor / indoor，当前为 {installation!r}"
+            )
+        self.room_offset_c = float(room_offset_c)
+        self.indoor_rh = float(indoor_rh)
+        if not (0.0 <= self.indoor_rh <= 1.0):
+            raise ValueError("indoor_rh 必须是 0~1 的分数（如 0.6）")
+        self.wind_shelter = float(wind_shelter)
+        if self.wind_shelter < 0.0:
+            raise ValueError("wind_shelter 不能为负数")
+        self.indoor_solar_fraction = float(indoor_solar_fraction)
+        if not (0.0 <= self.indoor_solar_fraction <= 1.0):
+            raise ValueError("indoor_solar_fraction 必须在 [0, 1] 内")
+        self.t_wall_offset_k = float(t_wall_offset_k)
+        self.solar_absorptivity = float(solar_absorptivity)
+        self.cloud_frac = float(cloud_frac)
+        if not (0.0 <= self.cloud_frac <= 1.0):
+            raise ValueError("cloud_frac 必须在 [0, 1] 内")
+        self.t_soil_c = float(t_soil_c)
+        self.covered = int(covered)
+        if self.covered not in (0, 1):
+            raise ValueError("covered 只能为 0（无盖）或 1（有盖）")
+
+        self.calibration_mode = str(calibration_mode).strip().lower()
+        if self.calibration_mode not in ("window_ls", "legacy"):
+            raise ValueError("calibration_mode 只能为 window_ls / legacy")
+        self.calibration_policy = str(calibration_policy).strip().lower()
+        if self.calibration_policy not in ("strict", "keep_last", "default"):
+            raise ValueError(
+                "calibration_policy 只能为 strict / keep_last / default"
+            )
+        self.calibration_window_h = float(calibration_window_h)
+        if self.calibration_window_h <= 0.0:
+            raise ValueError("calibration_window_h 必须为正数")
+        self.feasibility_margin_c = float(feasibility_margin_c)
+        self.infeasible_confirm_steps = max(1, int(infeasible_confirm_steps))
+        self.capacity_check = str(capacity_check).strip().lower()
+        if self.capacity_check not in ("off", "warn", "error"):
+            raise ValueError("capacity_check 只能为 off / warn / error")
+        self.installation_min_confidence = float(installation_min_confidence)
+        self.installation_latch_h = float(installation_latch_h)
+        self.installation_protect_h = float(installation_protect_h)
+        self.calibration_min_dt_c = float(calibration_min_dt_c)
+        self.q_bias_max_frac = float(q_bias_max_frac)
+
         # AIpump 的 DP 用模块常量 CONTROL_STEP_S；这里同步成 YAML 的控制步长。
         self._ctrl.CONTROL_STEP_S = self.control_step_s
 
         # ---- 算法内部设置（对应 AIpump read_settings 的派生量） ----
         heat_capacity = (self.area_m2 * self.depth_m * 1.0
                          * self._ctrl.WATER_CP_J_PER_KGK * 1000.0)
+        installation_value = {"outdoor": 0, "indoor": 1}.get(self.installation_mode, 0)
         self._settings: Dict[str, Any] = {
             "target_temp_c": self.target_temp,
             "ramp_h": self.ramp_h,
@@ -221,6 +301,29 @@ class AIPumpController:
             "freq_min_hz": self.freq_min,
             "freq_max_hz": self.freq_max,
             "eco_level": self.eco_level,
+            "installation_mode": self.installation_mode,
+            "installation": installation_value,
+            "room_offset_c": self.room_offset_c,
+            "indoor_rh": self.indoor_rh,
+            "wind_shelter": self.wind_shelter,
+            "indoor_solar_fraction": self.indoor_solar_fraction,
+            "t_wall_offset_k": self.t_wall_offset_k,
+            "solar_absorptivity": self.solar_absorptivity,
+            "cloud_frac": self.cloud_frac,
+            "t_soil_c": self.t_soil_c,
+            "covered": self.covered,
+            "calibration_mode": self.calibration_mode,
+            "calibration_policy": self.calibration_policy,
+            "feasibility_margin_c": self.feasibility_margin_c,
+            "infeasible_confirm_steps": self.infeasible_confirm_steps,
+            "capacity_check": self.capacity_check,
+            "loss_model": self.loss_model,
+            "t_wall_c": None,
+            "m2_params": self.m2_params,
+            "k_loss_se": 0.0,
+            "q_bias_w": 0.0,
+            "q_bias_max_frac": self.q_bias_max_frac,
+            "calibration_min_dt_c": self.calibration_min_dt_c,
         }
 
         # ---- 气象/电价预报数据源 ----
@@ -383,6 +486,34 @@ class AIPumpController:
         self.dp_calls = 0
         self.dp_fail_steps = 0
 
+        # ---- 散热模型/辨识/k_loss 状态 ----
+        self.installation = (1 if self.installation_mode == "indoor" else 0)
+        self.installation_source = ("config" if self.installation_mode != "auto"
+                                    else "prior")
+        self.installation_confidence = 0.0
+        self.inst_switches = 0
+        self._inst_streak = 0
+        self._inst_candidate: Optional[int] = None
+        self._inst_latched_until_h = 0.0
+        self.k_loss_se = 0.0
+        self.t_wall: Optional[float] = None      # M2 池壁慢状态
+        self._t_wall_ts: float = 0.0
+        self.q_bias_w = 0.0
+        self.k_loss_stale_h = 0.0
+        self.capacity_ratio = float("nan")
+        self.solar_w_m2 = 0.0
+        self.q_loss_pos_w = 0.0
+        self.q_gain_neg_w = 0.0
+        self.q_solar_w = 0.0
+        self._infeasible_streak = 0
+        self._capacity_checked = False
+        self._apply_installation_to_settings()
+
+    def _apply_installation_to_settings(self) -> None:
+        self._settings["installation"] = int(self.installation)
+        self._settings["k_loss_se"] = float(self.k_loss_se)
+        self._settings["q_bias_w"] = float(self.q_bias_w)
+
     # ------------------------------------------------------------------
     # 单步
     # ------------------------------------------------------------------
@@ -413,6 +544,7 @@ class AIPumpController:
 
         self.elapsed_hours = (t - self._t0) / 3600.0
         self._record_sample(t, tamb, rh_pct, twat)
+        self._update_wall(t, twat)
         self.step_count += 1
 
         # ---- 门禁：AI 未使能直接停机，不做预热 ----
@@ -450,6 +582,10 @@ class AIPumpController:
             self.mode = self.MODE_EXIT_INFEASIBLE
             return self._emit(0.0, "规划预算用尽")
 
+        # ---- 室内/室外辨识(auto): 证据不足时保持先验, 不做永久停机 ----
+        if self.installation_mode == "auto":
+            self._identify(t)
+
         # ---- k_loss 在线标定 ----
         if self.calibrate:
             self._calibrate(t)
@@ -485,6 +621,44 @@ class AIPumpController:
         return self._emit(freq)
 
     # ------------------------------------------------------------------
+    def _update_wall(self, t: float, twat: float) -> None:
+        """推进 M2 的池壁温度（慢状态，τ ≈ 40 h）。
+
+        用上一周期的实测水温 + 当前工况走一个 dt = t - 上次时刻 的显式 Euler；
+        池壁温度进 settings，供 DP 的表构建与可行性判定使用。
+        """
+        ctrl = self._ctrl
+        if self._settings.get("loss_model", ctrl.LOSS_MODEL_DEFAULT) != "m2":
+            return
+        if self.t_wall is None:
+            self.t_wall = float(ctrl.pool_model.M2_DEFAULT_PARAMS["t_wall0_c"])
+            self._t_wall_ts = t
+            self._settings["t_wall_c"] = self.t_wall
+            return
+        dt = float(t) - float(self._t_wall_ts)
+        self._t_wall_ts = t
+        if dt <= 0.0:
+            self._settings["t_wall_c"] = self.t_wall
+            return
+        env = self._weather_at(t)
+        air = ctrl.pool_air(env, self._settings)
+        m2_env = {"t_air": air["t_air"], "rh": air["rh"],
+                  "wind_ms": air["wind_ms"],
+                  "rain_mm_h": air["rain_mm_h"],
+                  "solar_w_m2": air["solar_w_m2"],
+                  "cloud": float(self._settings.get("cloud_frac",
+                                                   ctrl.CLOUD_FRAC_DEFAULT)),
+                  "area_m2": float(self._settings["area_m2"]),
+                  "depth_m": float(self._settings["depth_m"]),
+                  "indoor": int(self._settings.get("installation",
+                                                   ctrl.pool.INSTALL_OUTDOOR)),
+                  "covered": int(self._settings.get("covered", 0)),
+                  "t_soil_c": self._settings.get("t_soil_c")}
+        _, self.t_wall = ctrl.pool_model.step(
+            twat, self.t_wall, m2_env, dt, 0.0,
+            self._settings.get("m2_params"))
+        self._settings["t_wall_c"] = self.t_wall
+
     def _check_domain(self, tamb: float, rh_pct: float, twat: float) -> None:
         """按 AIpump 制热表域校验输入（对应 link.check_data 的量程）。
 
@@ -533,6 +707,7 @@ class AIPumpController:
     def _record_sample(self, t: float, tamb: float, rh_pct: float,
                        twat: float) -> None:
         wind, rain = self._wind_rain_at(t)
+        solar = self._weather_at(t)["solar_w_m2"]
         self._samples.append({
             "ts": t,
             "t_water": twat,
@@ -540,43 +715,132 @@ class AIPumpController:
             "rh": rh_pct / 100.0,
             "wind_ms": wind,
             "rain_mm_h": rain,
+            "solar_w_m2": solar,
             # 本区间内实际运行的频率：上一步下发的命令
             "freq": self._last_freq,
         })
 
+    def _calibration_window_h(self) -> float:
+        """legacy 复现旧口径的 1h 单窗口; window_ls 用配置的滚动窗口。"""
+        if self.calibration_mode == "legacy":
+            return 1.0
+        return self.calibration_window_h
+
     def _calibrate(self, t: float) -> None:
         window = self._ctrl.last_window_samples(
-            self._samples, t, self._ctrl.CALIBRATION_WINDOW_H
+            self._samples, t, self._calibration_window_h()
         )
         if len(window) < 2:
             self.k_loss_skip_steps += 1
+            self.k_loss_stale_h += self.control_step_s / 3600.0
             return
-        # 停机区间没有制热量，能量平衡不适用；等下一个有频率的区间再标定。
-        if any(sample["freq"] <= 0.0 for sample in window[1:]):
+        if not self._capacity_checked:
+            self._check_capacity(window)
+
+        # 单窗口退化估计已被移除: 1~2 个区间的点估计不是辨识, 会把 k 随窗口
+        # 滑动推走(实测 10 h 内从 1.0 推到 3.3)。区间不足一律保留旧值。
+        info = self._ctrl.estimate_k_loss(window, self._settings, self.k_loss)
+        if not info["ok"]:
             self.k_loss_skip_steps += 1
-            return
-        # 低频运行时 1 h 温升可能小于 AIpump 的标定门限；此时跳过而不是终止，
-        # 沿用上一次的 k_loss（AIpump 原程序在这里会 fail-fast）。
-        rise = window[-1]["t_water"] - window[0]["t_water"]
-        if abs(rise) < self._ctrl.CALIBRATION_MIN_RISE_C:
-            self.k_loss_skip_steps += 1
-            return
-        try:
-            info = self._ctrl.estimate_k_loss(window, self._settings, self.k_loss)
-            self.k_loss = float(info["k"])
-            self.k_loss_valid_steps += 1
-            if self.verbose:
-                self._log(
-                    f"k_loss 标定: {info['n']} 个采样/{info['span_h']:.2f}h, "
-                    f"k_raw={info['k_raw']:.3f}, 采用 {self.k_loss:.3f}"
+            self.k_loss_stale_h += self.control_step_s / 3600.0
+            if self.strict or self.calibration_policy == "strict":
+                raise RuntimeError(
+                    f"[AIpump] k_loss 标定不可用: {info['reason']}"
                 )
-        except Exception as exc:                     # noqa: BLE001 - MIL 下需继续推进
-            self.k_loss_skip_steps += 1
-            if self.strict:
-                raise
-            self._log(f"k_loss 标定失败，沿用 {self.k_loss:.3f}: {exc}")
+            if self.verbose or self.k_loss_stale_h >= 24.0:
+                self._log(
+                    f"k_loss 标定不可用，沿用 {self.k_loss:.3f}"
+                    f"（已 {self.k_loss_stale_h:.0f}h 无有效窗口）: {info['reason']}"
+                )
+            return
+
+        self.k_loss = float(info["k"])
+        self.k_loss_se = float(info["k_se"])
+        self.q_bias_w = float(info["q_bias"])
+        self.k_loss_stale_h = 0.0
+        self.k_loss_valid_steps += 1
+        self._apply_installation_to_settings()
+        if self.verbose:
+            self._log(
+                f"k_loss 标定: {info['n']} 区间/{info['span_h']:.1f}h, "
+                f"k_raw={info['k_raw']:.3f} se={info['k_se']:.3f}, "
+                f"采用 {self.k_loss:.3f}, q_bias={self.q_bias_w:.0f}W"
+            )
+
+    def _check_capacity(self, window: list) -> None:
+        """预热段反解热容，暴露几何/容量填错（F-8）。"""
+        if self.capacity_check == "off":
+            self._capacity_checked = True
+            return
+        info = self._ctrl.estimate_capacity(window, self._settings)
+        self._capacity_checked = True
+        if not np.isfinite(info["ratio"]):
+            return
+        self.capacity_ratio = float(info["ratio"])
+        if info["ok"]:
+            return
+        msg = (f"热容/几何不一致: 配置 {info['c_config_j_per_k'] / 3.6e6:.3f}kWh/K,"
+               f" 预热段实测 {info['c_j_per_k'] / 3.6e6:.3f}kWh/K,"
+               f" 比值 {info['ratio']:.2f} 超出 [0.5, 2.0]")
+        if self.capacity_check == "error":
+            raise ValueError(f"[AIpump] {msg}")
+        self._log(msg)
+
+    def _identify(self, t: float) -> None:
+        """室内/室外自动辨识（仅 auto 模式）: 2 次一致才切换, 切换后锁存。"""
+        if self.elapsed_hours < self._inst_latched_until_h:
+            return
+        result = self._ctrl.pool_installation.classify(self._samples, self._settings)
+        if result["installation"] is None:
+            self._inst_streak = 0
+            self._inst_candidate = None
+            return
+        confidence = float(result["confidence"])
+        candidate = int(result["installation"])
+        if confidence < self.installation_min_confidence:
+            self._inst_streak = 0
+            self._inst_candidate = None
+            return
+        if candidate == self.installation:
+            self._inst_streak = 0
+            self._inst_candidate = None
+            self.installation_confidence = confidence
+            return
+        if candidate == self._inst_candidate:
+            self._inst_streak += 1
+        else:
+            self._inst_candidate = candidate
+            self._inst_streak = 1
+        if self._inst_streak < self._ctrl.INSTALL_SWITCH_CONFIRM:
+            return
+
+        old = self.installation
+        self.installation = candidate
+        self.installation_source = "auto"
+        self.installation_confidence = confidence
+        self.inst_switches += 1
+        self._inst_streak = 0
+        self._inst_candidate = None
+        self._inst_latched_until_h = self.elapsed_hours + self.installation_latch_h
+        self._apply_installation_to_settings()
+        self._log(
+            f"安装环境辨识切换: {old} -> {candidate}"
+            f"（置信度 {confidence:.2f}, {result['reason']},"
+            f" 锁存 {self.installation_latch_h:.0f}h）"
+        )
+
+    def _update_diagnostics(self, t: float, twat: float) -> None:
+        """记录当前散热分项（供结果列/报告引用）。"""
+        env = self._weather_at(t)
+        terms = self._ctrl.pool_terms(twat, env, self._settings,
+                                      self.area_m2, self.depth_m)
+        self.solar_w_m2 = float(env.get("solar_w_m2", 0.0))
+        self.q_loss_pos_w = float(terms["loss_pos"])
+        self.q_gain_neg_w = float(terms["gain_neg"])
+        self.q_solar_w = float(terms["solar"])
 
     def _plan(self, t: float, twat: float) -> Optional[Dict[str, Any]]:
+        self._update_diagnostics(t, twat)
         forecast = self._forecast(t)
         prices, anchor = self._prices(t)
         self.dp_calls += 1
@@ -584,6 +848,7 @@ class AIPumpController:
             plan = self._ctrl.plan_frequencies(
                 twat, t, self.elapsed_hours, self._settings,
                 prices, anchor, forecast, self.k_loss,
+                k_loss_se=self.k_loss_se,
             )
         except Exception as exc:                     # noqa: BLE001 - MIL 下需继续推进
             self.dp_fail_steps += 1
@@ -597,11 +862,39 @@ class AIPumpController:
             self.fastest_hours = float(plan.get("fastest_hours", 0.0))
             self.full_power_end_temp = float(plan.get("full_power_end_temp", twat))
             self._update_countdown(plan.get("countdown_hours", 0))
+            self._infeasible_streak += 1
+            need = self.infeasible_confirm_steps
             self._log(
-                f"规划不可行: 满频只能到 {self.full_power_end_temp:.2f}C, "
+                f"规划不可行({self._infeasible_streak}/{need}): "
+                f"满频(k_hi={plan.get('k_hi', self.k_loss):.3f})只能到 "
+                f"{self.full_power_end_temp:.2f}C, "
                 f"允许下限 {plan.get('required_end_temp', float('nan')):.2f}C"
             )
+            if self._infeasible_streak < need:
+                # 单周期不足以判死：维持当前频率，下一周期再确认
+                self.mode = self.MODE_HEATING
+                return {"hold": True, "first_frequency_hz": self.current_freq,
+                        "countdown_hours": plan.get("countdown_hours", 0),
+                        "fastest_hours": self.fastest_hours,
+                        "full_power_end_temp": self.full_power_end_temp,
+                        "planned_cost_yuan": 0.0}
+            if (self.installation_mode == "auto"
+                    and self.elapsed_hours < self.installation_protect_h):
+                # 室内/室外还没辨识完: 先验可能错(室内按室外算会把可行判成不可行),
+                # 这段时间只维持加热, 不做永久停机。
+                self._infeasible_streak = 0
+                self.mode = self.MODE_HEATING
+                self._log(
+                    f"安装环境未辨识完成({self.elapsed_hours:.0f}h/"
+                    f"{self.installation_protect_h:.0f}h), 暂缓不可行判定"
+                )
+                return {"hold": True, "first_frequency_hz": self.current_freq,
+                        "countdown_hours": plan.get("countdown_hours", 0),
+                        "fastest_hours": self.fastest_hours,
+                        "full_power_end_temp": self.full_power_end_temp,
+                        "planned_cost_yuan": 0.0}
             return None
+        self._infeasible_streak = 0
         return plan
 
     def _update_countdown(self, hours: Any) -> None:

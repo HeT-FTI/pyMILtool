@@ -53,31 +53,53 @@ def evaluate(expr: str, names: dict = None) -> float:
     :param expr: 算式文本
     :param names: 允许在算式中引用的名称 -> 数值（未登记的名称会报错）
     :return: 浮点结果
+
+    AST 按算式文本缓存（结果列每行都要重算，解析一次即可），因此对同一算式
+    反复调用只花遍历开销。
     """
     names = names or {}
-
-    def walk(node):
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-                return node.value
-            raise ValueError(f"不支持的常量: {node.value!r}")
-        if isinstance(node, ast.Name):
-            if node.id in _FUNCS:
-                raise ValueError(f"函数 {node.id} 不能单独使用: {expr!r}")
-            if node.id not in names:
-                available = ", ".join(sorted(names)) or "无"
-                raise ValueError(f"算式中出现未知名称 '{node.id}'（可用: {available}）")
-            return names[node.id]
-        if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
-            return _BIN_OPS[type(node.op)](walk(node.left), walk(node.right))
-        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
-            return _UNARY_OPS[type(node.op)](walk(node.operand))
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id in _FUNCS and not node.keywords):
-            return _FUNCS[node.func.id](*[walk(arg) for arg in node.args])
-        raise ValueError(f"算式中出现不支持的语法: {expr!r}")
-
     try:
-        return float(walk(ast.parse(expr, mode="eval").body))
+        return float(_walk(_parse_cached(expr), names, expr))
     except SyntaxError as exc:
         raise ValueError(f"算式语法错误: {expr!r} ({exc.msg})") from exc
+
+
+_AST_CACHE: dict = {}
+
+
+def _parse_cached(expr: str):
+    """解析一次并缓存 AST（同一文本的 SyntaxError 也缓存，避免重复抛）"""
+    hit = _AST_CACHE.get(expr)
+    if hit is None:
+        try:
+            hit = ("ok", ast.parse(expr, mode="eval").body)
+        except SyntaxError as exc:
+            hit = ("err", exc.msg)
+        _AST_CACHE[expr] = hit
+    status, payload = hit
+    if status == "err":
+        raise ValueError(f"算式语法错误: {expr!r} ({payload})")
+    return payload
+
+
+def _walk(node, names: dict, expr: str):
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        raise ValueError(f"不支持的常量: {node.value!r}")
+    if isinstance(node, ast.Name):
+        if node.id in _FUNCS:
+            raise ValueError(f"函数 {node.id} 不能单独使用: {expr!r}")
+        if node.id not in names:
+            available = ", ".join(sorted(names)) or "无"
+            raise ValueError(f"算式中出现未知名称 '{node.id}'（可用: {available}）")
+        return names[node.id]
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        return _BIN_OPS[type(node.op)](_walk(node.left, names, expr),
+                                       _walk(node.right, names, expr))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+        return _UNARY_OPS[type(node.op)](_walk(node.operand, names, expr))
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in _FUNCS and not node.keywords):
+        return _FUNCS[node.func.id](*[_walk(arg, names, expr) for arg in node.args])
+    raise ValueError(f"算式中出现不支持的语法: {expr!r}")

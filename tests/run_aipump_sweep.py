@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import sys
@@ -45,14 +46,85 @@ from core.scheduler import Scheduler  # noqa: E402
 from visualization.visualizer import Visualizer  # noqa: E402
 
 BASE_CONFIG = ROOT / "config" / "simulation_config_aipump.yaml"
-OUT_ROOT = ROOT / "results" / "sweep"
+
+# 输出根目录：可用环境变量 AIPUMP_SWEEP_OUT 改到独立文件夹（相对路径按工程根解析）。
+# 用环境变量而不是命令行参数，是因为 Windows 的 spawn 模式会重新导入本模块，
+# 子进程只靠环境变量能稳定继承同一个 OUTPUT 目录。
+OUT_ROOT = Path(os.environ.get("AIPUMP_SWEEP_OUT") or (ROOT / "results" / "sweep"))
+if not OUT_ROOT.is_absolute():
+    OUT_ROOT = (ROOT / OUT_ROOT).resolve()
 DATA = "data"
 BASE_PRICE = f"{DATA}/price_sample.csv"
 BASE_WEATHER = f"{DATA}/weather_aipump.csv"
 STOP_H = 120.0
 
+# 两代被控对象：
+#   weather —— 带 Tamb_db_C/RH_pct/wind_ms/rain_mm_h/solar_W_m2 端口（默认）
+#   legacy  —— 只有 UA_in、无天气端口，仅用于复现 v1 报告的数字
+WEATHER_FMU = "./FMU_HP_Tank_RLF_weather.fmu"
+LEGACY_FMU = "./FMU_HP_Tank_RLF.fmu"
+
+# 室内池的"池边微气候"：1206 装在室外机，池边空气 = 1206 + 5 K、
+# 静风、无雨、透射日照按 indoor_solar_fraction。python plant 与 weather FMU
+# 都需要这一层换算，FMU 侧用信号 scale/offset 表达。
+INDOOR_PLANT_INPUTS = {
+    "Tamb_db_C": {"src": "weather.Tamb_db_C", "offset": 5.0},
+    "RH_pct": 60.0,
+    "wind_ms": 0.1,
+    "rain_mm_h": 0.0,
+    "solar_W_m2": {"src": "weather.solar_w_m2", "scale": 0.3},
+}
+OUTDOOR_PLANT_INPUTS = {
+    "Tamb_db_C": "weather.Tamb_db_C",
+    "RH_pct": "weather.RH",
+    "wind_ms": "weather.wind_ms",
+    "rain_mm_h": "weather.rain_mm_h",
+    "solar_W_m2": "weather.solar_w_m2",
+}
+
 # 默认保留逐点 CSV 的用例（其余只留指标，避免 sweep 目录过大）
 DEFAULT_KEEP_CSV = ("n1", "n3", "d3_r72_ext", "w3", "e9_t35", "m2_small")
+
+# 天气零阶保持：60 s 才重新插值一次天气（详见 scheduler.RunContext）。
+# 实测对 120 h 轨迹的温度影响 <0.005 K，FMU 步进提速约 5~6 倍。
+DEFAULT_WEATHER_HOLD_S = 60.0
+
+# 分层用例集：改代码时按 S→M→L→X 逐层加码，最后跑 X 全量。
+# S ≈ 4 min、M ≈ 9 min、L ≈ 25 min、X ≈ 40 min（8 进程，120 h/例）。
+CASE_SETS = {
+    "S": (
+        "s12_regression",       # 旧 FMU 逐位基准
+        "n1",                   # 名义工况：24→28 ℃，环境 20~23 ℃
+        "n3",                   # 极端低温
+        "s3_outdoor_rain",      # 户外自动辨识 + 降雨
+        "s8_indoor_sunroom",    # 阳光房（k 不可辨识的已知场景）
+        "e9_t35",               # 高温工况（净得热分支）
+    ),
+    "M": (
+        "s12_regression", "n1", "n3", "s3_outdoor_rain", "s8_indoor_sunroom", "e9_t35",
+        "p0_b0_r1",             # 相对指标基准
+        "n5", "e2_env5", "e6_rh95", "e7_init15", "e10_t36",
+        "m1_ua200", "m2_small", "m3_wind8", "m3_rain20",
+        "s1_outdoor_sunny", "s5_indoor_constant", "s6_indoor_misconfig",
+        "w4", "c1_r72", "p1_outdoor_sunny",
+    ),
+    "L": (
+        "s12_regression", "p0_b0_r1",
+        "n1", "n2", "n3", "n4", "n5",
+        "e1_env20", "e2_env5", "e2_env15", "e3_env35", "e3_env40", "e4_env42",
+        "e5_rh90", "e6_rh30", "e6_rh95", "e7_init15", "e8_init10",
+        "e9_t26", "e9_t35", "e10_t36",
+        "m1_ua100", "m1_ua200", "m1_ua800", "m2_small", "m2_large",
+        "m3_wind0", "m3_wind8", "m3_rain20", "m4_fc_bias", "m5_noise",
+        "c1_r72", "c2_w180", "c3_f45", "c4_db05", "c5_latch", "c7_strict",
+        "w1", "w4", "w5", "w8",
+        "d3_r72_ext", "d4_cheap_last",
+        "s1_outdoor_sunny", "s2_outdoor_night", "s3_outdoor_rain",
+        "s5_indoor_constant", "s6_indoor_misconfig", "s7_outdoor_auto",
+        "s8_indoor_sunroom",
+        "p1_outdoor_sunny", "p5_indoor", "p8_indoor_sunroom",
+    ),
+}
 
 
 # ----------------------------------------------------------------------
@@ -117,9 +189,13 @@ def build_cases() -> list[dict]:
     add("e10_t36", "T2", "目标 36C（适配器应拒绝）", target=36.0, expect_error=True)
 
     # ---------------- T3 模型/参数失配 ----------------
-    add("m1_ua100", "T3", "FMU UA_in=100 W/K", plant={"UA_in": 100.0})
-    add("m1_ua200", "T3", "FMU UA_in=200 W/K", plant={"UA_in": 200.0})
-    add("m1_ua800", "T3", "FMU UA_in=800 W/K", plant={"UA_in": 800.0})
+    # UA_in 只有旧 FMU 有；weather FMU 无此端口，这三条标 plant_fmu=legacy
+    add("m1_ua100", "T3", "FMU UA_in=100 W/K（旧 FMU）", plant={"UA_in": 100.0},
+        plant_fmu="legacy")
+    add("m1_ua200", "T3", "FMU UA_in=200 W/K（旧 FMU）", plant={"UA_in": 200.0},
+        plant_fmu="legacy")
+    add("m1_ua800", "T3", "FMU UA_in=800 W/K（旧 FMU）", plant={"UA_in": 800.0},
+        plant_fmu="legacy")
     add("m2_small", "T3", "算法池体填错 4m2/0.6m（FMU 不变）",
         params={"area_m2": 4.0, "depth_m": 0.6})
     add("m2_large", "T3", "算法池体填错 100m2/2m（FMU 不变）",
@@ -169,6 +245,57 @@ def build_cases() -> list[dict]:
     add("d4_cheap_last", "T6", "紧预算72h + 谷段后置 5.0/0.05",
         params={"ramp_h": 72.0}, price=f"{DATA}/price_cheap_last.csv")
 
+    # ---------------- T7 散热模型: 五路天气 + 室内/室外 ----------------
+    # 主载体 = weather FMU（真实天气端口）；p* 为 Python plant 对照，用于把
+    # "算法是否正确" 与 "FMU 与算法模型是否一致" 分开看。
+    add("s1_outdoor_sunny", "T7", "室外晴天 GHI 0~800（weather FMU）",
+        weather=f"{DATA}/weather_sunny.csv",
+        params={"weather_csv": f"{DATA}/weather_sunny.csv"})
+    add("s2_outdoor_night", "T7", "室外无日照（weather FMU）",
+        weather=f"{DATA}/weather_aipump.csv",
+        params={"weather_csv": f"{DATA}/weather_aipump.csv"})
+    add("s3_outdoor_rain", "T7", "室外降雨 20 mm/h（weather FMU）",
+        weather=f"{DATA}/weather_rain.csv",
+        params={"weather_csv": f"{DATA}/weather_rain.csv"})
+    add("s5_indoor_constant", "T7", "室内机房（weather FMU 喂室内微气候）",
+        weather=f"{DATA}/weather_indoor.csv", plant_indoor=True,
+        params={"weather_csv": f"{DATA}/weather_indoor.csv",
+                "installation": "indoor"})
+    add("s6_indoor_misconfig", "T7", "室内但算法先验 outdoor + auto（应辨识 indoor）",
+        weather=f"{DATA}/weather_indoor.csv", plant_indoor=True,
+        params={"weather_csv": f"{DATA}/weather_indoor.csv",
+                "installation": "auto"})
+    add("s7_outdoor_auto", "T7", "室外晴天 + auto（先验 outdoor，应维持）",
+        weather=f"{DATA}/weather_sunny.csv",
+        params={"weather_csv": f"{DATA}/weather_sunny.csv",
+                "installation": "auto"})
+    add("s8_indoor_sunroom", "T7", "室内阳光房 30% 透光（weather FMU）",
+        weather=f"{DATA}/weather_indoor_sunroom.csv", plant_indoor=True,
+        params={"weather_csv": f"{DATA}/weather_indoor_sunroom.csv",
+                "installation": "auto", "indoor_solar_fraction": 0.3})
+    # Python plant 对照（与 pool.loss_q_terms 同构, k_plant 为真值）
+    add("p1_outdoor_sunny", "T7", "室外晴天（Python plant, k=0.57）",
+        plant_type="python", weather=f"{DATA}/weather_sunny.csv",
+        params={"weather_csv": f"{DATA}/weather_sunny.csv"},
+        plant_params={"installation": 0, "k_plant": 0.57})
+    add("p5_indoor", "T7", "室内（Python plant, k=0.57）",
+        plant_type="python", weather=f"{DATA}/weather_indoor.csv",
+        params={"weather_csv": f"{DATA}/weather_indoor.csv",
+                "installation": "auto"},
+        plant_params={"installation": 1, "k_plant": 0.57})
+    add("p8_indoor_sunroom", "T7", "室内阳光房（Python plant, k=0.57）",
+        plant_type="python", weather=f"{DATA}/weather_indoor_sunroom.csv",
+        params={"weather_csv": f"{DATA}/weather_indoor_sunroom.csv",
+                "installation": "auto", "indoor_solar_fraction": 0.3},
+        plant_params={"installation": 1, "k_plant": 0.57,
+                      "indoor_solar_fraction": 0.3})
+    # 旧口径对照: legacy 标定 + 1h 窗口 + 旧 FMU, 结果应与 v1 的 n1 逐位一致
+    add("s12_regression", "T7", "v1 逐位回归（legacy 标定 + 0 维散热 + 旧 FMU）",
+        plant_fmu="legacy",
+        params={"calibration_mode": "legacy", "feasibility_margin_c": 0.0,
+                "infeasible_confirm_steps": 1, "installation": "outdoor",
+                "loss_model": "legacy"})
+
     return cases
 
 
@@ -204,6 +331,8 @@ def _write_forecast_csv(case_id: str, bias: dict) -> str:
 def _make_config(case: dict) -> Config:
     data = copy.deepcopy(Config.load(str(BASE_CONFIG)).raw())
     data["simulation"]["stop_time"] = STOP_H * 3600.0
+    data["simulation"]["weather_hold_s"] = float(
+        case.get("weather_hold_s", DEFAULT_WEATHER_HOLD_S))
     data["output"]["save_csv"] = False
     data["output"]["save_plot"] = False
 
@@ -243,7 +372,12 @@ def _make_config(case: dict) -> Config:
                                         "planned_cost_yuan", "fastest_h",
                                         "k_loss_valid_steps", "k_loss_skip_steps",
                                         "dp_calls", "dp_fail_steps",
-                                        "domain_warnings")}
+                                        "domain_warnings", "k_loss_se",
+                                        "k_loss_stale_h", "q_bias_w",
+                                        "installation", "installation_confidence",
+                                        "inst_switches", "capacity_ratio",
+                                        "solar_w_m2", "q_loss_pos_w",
+                                        "q_gain_neg_w", "q_solar_w")}
     else:
         params = dict(algo.get("params") or {})
         params["weather_csv"] = weather
@@ -258,8 +392,58 @@ def _make_config(case: dict) -> Config:
         algo["params"] = params
 
     plant = data["blocks"]["plant"]
+    plant_fmu = case.get("plant_fmu", "weather")
+    if case.get("plant_type") == "python":
+        case_params = case.get("params") or {}
+        pparams = {
+            "area_m2": float(case_params.get("area_m2", 20.0)),
+            "depth_m": float(case_params.get("depth_m", 1.5)),
+            "Twat_init_C": float(case.get("init_water", 24.0)),
+            "k_plant": 1.0,
+            "installation": 0,
+            "room_offset_c": 5.0,
+            "sample_time": float(data["simulation"]["step_size"]),
+        }
+        pparams.update(case.get("plant_params") or {})
+        data["blocks"]["plant"] = {
+            "type": "python",
+            "module": "algorithms.pool_plant",
+            "class": "PoolPlant",
+            "sample_time": float(data["simulation"]["step_size"]),
+            "params": pparams,
+            "inputs": {
+                "freq": "algo.freq_Hz",
+                "Tamb_db": "weather.Tamb_db_C",
+                "RH": "weather.RH",
+                "wind_ms": "weather.wind_ms",
+                "rain_mm_h": "weather.rain_mm_h",
+                "solar_w_m2": "weather.solar_w_m2",
+            },
+            "outputs": ["Twat_C", "Q_HP_W", "Power_HP_W"],
+            "initial_outputs": {"Twat_C": "state:Twat_C", "Q_HP_W": 0.0,
+                                "Power_HP_W": 0.0},
+        }
+        return Config.from_dict(data, str(ROOT))
+
     if case.get("init_water") is not None:
         plant["init"]["Twat_init_C"] = float(case["init_water"])
+
+    if plant_fmu == "legacy":
+        plant["path"] = LEGACY_FMU
+        plant["inputs"] = {
+            "Tamb_db_C": "weather.Tamb_db_C",
+            "RH_pct": "weather.RH",
+            "freq_Hz": "algo.freq_Hz",
+            "UA_in": "const:400.0",
+        }
+    else:
+        plant["path"] = WEATHER_FMU
+        climate = (INDOOR_PLANT_INPUTS if case.get("plant_indoor")
+                   else OUTDOOR_PLANT_INPUTS)
+        plant["inputs"] = dict(climate)
+        plant["inputs"]["freq_Hz"] = "algo.freq_Hz"
+        plant["inputs"].update(case.get("plant_inputs") or {})
+
     for name, value in (case.get("plant") or {}).items():
         plant["inputs"][name] = f"const:{float(value)}"
 
@@ -318,6 +502,14 @@ def compute_metrics(df: pd.DataFrame, case: dict) -> dict:
     fails = col("dp_fail_steps")
     warn = col("domain_warnings")
     fastest = col("fastest_h")
+    k_se = col("k_loss_se")
+    inst = col("installation")
+    inst_conf = col("installation_confidence")
+    inst_sw = col("inst_switches")
+    cap_ratio = col("capacity_ratio")
+    q_solar = col("q_solar_w")
+    q_loss_pos = col("q_loss_pos_w")
+    solar_in = col("solar_w_m2")
 
     t_full = None
     if reached and fastest is not None:
@@ -356,6 +548,18 @@ def compute_metrics(df: pd.DataFrame, case: dict) -> dict:
         "dp_fail_ratio": (float(fails[-1] / max(calls[-1], 1))
                           if calls is not None else None),
         "domain_warnings": int(warn[-1]) if warn is not None else None,
+        "k_loss_se_final": float(k_se[-1]) if k_se is not None else None,
+        "installation_final": int(inst[-1]) if inst is not None else None,
+        "installation_confidence_final": (float(inst_conf[-1])
+                                          if inst_conf is not None else None),
+        "inst_switches": int(inst_sw[-1]) if inst_sw is not None else None,
+        "capacity_ratio": float(cap_ratio[-1]) if cap_ratio is not None else None,
+        "q_solar_mean_w": float(q_solar.mean()) if q_solar is not None else None,
+        "q_loss_pos_mean_w": (float(q_loss_pos.mean())
+                              if q_loss_pos is not None else None),
+        "solar_peak_w_m2": float(solar_in.max()) if solar_in is not None else None,
+        "plant": ("python" if case.get("plant_type") == "python"
+                  else case.get("plant_fmu", "weather")),
         "mode_exit_h": (float(t[mode == 3][0]) if (mode is not None and (mode == 3).any())
                         else None),
     }
@@ -417,6 +621,11 @@ def run_case(case: dict, keep_csv: bool, plot: bool = False) -> dict:
     started = time.time()
     try:
         cfg = _make_config(case)
+        fp = config_fingerprint(cfg.raw())
+        if case.get("_skip_if_cached") and _cached_ok(out_dir, fp):
+            cached = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+            cached["cached"] = True
+            return cached
         with open(out_dir / "config.yaml", "w", encoding="utf-8") as f:
             yaml.safe_dump(cfg.raw(), f, allow_unicode=True, sort_keys=False)
 
@@ -456,10 +665,84 @@ def run_case(case: dict, keep_csv: bool, plot: bool = False) -> dict:
                         metrics["plot"] = f"failed: {type(exc).__name__}: {exc}"
                         print(metrics["plot"])
         (out_dir / "metrics.json").write_text(
-            json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
+            json.dumps(dict(metrics, fingerprint=fp), ensure_ascii=False, indent=2),
+            encoding="utf-8")
         return metrics
     finally:
         os.chdir(old_cwd)
+
+
+# ----------------------------------------------------------------------
+# 指纹 / 缓存 / 去重
+# ----------------------------------------------------------------------
+# 影响结果的源码文件：改动其中任何一个，缓存即失效
+_CODE_GLOBS = (
+    "AIpump/*.py",
+    "algorithms/*.py",
+    "core/*.py",
+    "core/blocks/*.py",
+    "visualization/*.py",
+    "tests/run_aipump_sweep.py",
+    "config/simulation_config_aipump.yaml",
+)
+
+
+def code_fingerprint() -> str:
+    """源码指纹（进程内只算一次）。文件修改时间 + 大小足够，读全文太慢。"""
+    global _CODE_FINGERPRINT
+    if _CODE_FINGERPRINT is not None:
+        return _CODE_FINGERPRINT
+    h = hashlib.sha1()
+    for pattern in _CODE_GLOBS:
+        for path in sorted(ROOT.glob(pattern)):
+            st = path.stat()
+            h.update(f"{path.name}:{st.st_size}:{int(st.st_mtime)}".encode())
+    _CODE_FINGERPRINT = h.hexdigest()[:16]
+    return _CODE_FINGERPRINT
+
+
+_CODE_FINGERPRINT: str | None = None
+
+
+def config_fingerprint(raw: dict) -> str:
+    """用例配置 + 源码指纹；用于 --incremental 判断能否复用上次结果。"""
+    blob = json.dumps(raw, sort_keys=True, ensure_ascii=False, default=str)
+    h = hashlib.sha1(blob.encode("utf-8"))
+    h.update(code_fingerprint().encode())
+    return h.hexdigest()[:16]
+
+
+def _cached_ok(out_dir: Path, fingerprint: str) -> bool:
+    path = out_dir / "metrics.json"
+    if not path.exists():
+        return False
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return cached.get("status") == "ok" and cached.get("fingerprint") == fingerprint
+
+
+def _case_signature(case: dict) -> str:
+    """去掉 id/group/title 后的用例内容签名：签名相同 = 同一场仿真。"""
+    body = {k: v for k, v in case.items()
+            if k not in ("id", "group", "title", "_skip_if_cached")}
+    return json.dumps(body, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def dedupe_cases(cases: list[dict]) -> tuple[list[dict], dict[str, str]]:
+    """合并重复用例，返回 (待跑用例, {重复 id: 代表 id})。"""
+    seen: dict[str, str] = {}
+    unique: list[dict] = []
+    alias: dict[str, str] = {}
+    for case in cases:
+        sig = _case_signature(case)
+        if sig in seen:
+            alias[case["id"]] = seen[sig]
+            continue
+        seen[sig] = case["id"]
+        unique.append(case)
+    return unique, alias
 
 
 # ----------------------------------------------------------------------
@@ -543,15 +826,43 @@ def run_probes() -> dict:
         result["p0_2"] = matrix
 
         # P0-3 数据契约自检
+        try:
+            pool.loss_q(25.0, 20.0, 70.0, 1.0, 20.0, 1.5)
+            rh_pct_guard = "no error"
+        except ValueError:
+            rh_pct_guard = "ValueError"
         result["p0_3"] = {
             "heat_q_freq0": pump.heat_q(25.0, 0.7, 25.0, 0.0),
             "env_clamp_15_eq_20": pump.heat_q(15.0, 0.7, 25.0, 58.0) == pump.heat_q(20.0, 0.7, 25.0, 58.0),
             "rh_clamp_03_eq_05": pump.heat_q(25.0, 0.3, 25.0, 58.0) == pump.heat_q(25.0, 0.5, 25.0, 58.0),
             "water_clamp_10_eq_15": pump.heat_q(25.0, 0.7, 10.0, 58.0) == pump.heat_q(25.0, 0.7, 15.0, 58.0),
             "freq_clamp_120_eq_100": pump.heat_q(25.0, 0.7, 25.0, 120.0) == pump.heat_q(25.0, 0.7, 25.0, 100.0),
-            "rh_frac_vs_pct_ratio": round(
-                pool.loss_q(25.0, 20.0, 0.7, 1.0, 20.0, 1.5)
-                / pool.loss_q(25.0, 20.0, 70.0, 1.0, 20.0, 1.5), 3),
+            # RH 传百分数必须拒绝(旧实现会静默反号, 报告 F-14)
+            "rh_pct_guard": rh_pct_guard,
+            "wet_bulb_15_07": round(pool.wet_bulb_c(15.0, 0.7), 2),
+        }
+
+        # P0-4 散热模型: 五路天气 + 室内/室外
+        outdoor = pool.loss_q_terms(28.0, 20.0, 0.7, 1.0, 20.0, 1.5)
+        indoor = pool.loss_q_terms(28.0, 27.0, 0.6, 1.0, 20.0, 1.5,
+                                   installation=pool.INSTALL_INDOOR)
+        sun500 = pool.loss_q_terms(28.0, 20.0, 0.7, 1.0, 20.0, 1.5,
+                                   solar_w_m2=500.0)
+        rain20 = pool.loss_q_terms(28.0, 15.0, 0.7, 1.0, 20.0, 1.5,
+                                   rain_mm_h=20.0)
+        covered = pool.loss_q_terms(28.0, 20.0, 0.7, 1.0, 20.0, 1.5,
+                                    solar_w_m2=500.0, covered=1)
+        result["p0_4"] = {
+            "outdoor_kw": round(outdoor["loss_nominal"] / 1000.0, 3),
+            "indoor_kw": round(indoor["loss_nominal"] / 1000.0, 3),
+            "indoor_outdoor_ratio": round(indoor["loss_nominal"]
+                                          / outdoor["loss_nominal"], 3),
+            "solar_500_kw": round(sun500["solar"] / 1000.0, 3),
+            "solar_with_k057_kw": round(pool.loss_q(28.0, 20.0, 0.7, 1.0, 20.0, 1.5,
+                                                  0.57, solar_w_m2=500.0) / 1000.0, 3),
+            "rain20_kw": round(rain20["rain"] / 1000.0, 3),
+            "covered_solar_kw": round(covered["solar"] / 1000.0, 3),
+            "covered_loss_kw": round(covered["loss_nominal"] / 1000.0, 3),
         }
 
         # P0-5 DP 计算量
@@ -602,19 +913,42 @@ def _finalize(summary: pd.DataFrame) -> pd.DataFrame:
     return summary
 
 
+def _load_previous_summary() -> pd.DataFrame | None:
+    path = OUT_ROOT / "summary.csv"
+    if not path.exists():
+        return None
+    try:
+        return pd.read_csv(path, encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AIpump MIL 批量用例执行器")
     parser.add_argument("--only", default="", help="逗号分隔的用例 ID")
+    parser.add_argument("--set", default="", choices=("", "X") + tuple(CASE_SETS),
+                        help="分层用例集：S 冒烟 / M 中途 / L 回归 / X 全量")
     parser.add_argument("--workers", type=int, default=0,
-                        help="并行进程数；0 = min(6, CPU-1)")
+                        help="并行进程数；0 = CPU 核数")
     parser.add_argument("--keep-csv", default=", ".join(DEFAULT_KEEP_CSV))
     parser.add_argument("--plot", action="store_true",
                         help="每个用例额外写 simulation_plot.png")
+    parser.add_argument("--merge", action="store_true",
+                        help="把本次结果合并进已有 summary.csv（--only/--set 默认开启）")
+    parser.add_argument("--no-merge", action="store_true",
+                        help="强制用本次结果整体覆盖 summary.csv")
+    parser.add_argument("--incremental", action="store_true",
+                        help="跳过 metrics.json 指纹未变的用例（配置或源码改动即失效）")
+    parser.add_argument("--exact", action="store_true",
+                        help="天气逐拍插值（weather_hold_s=0），用于逐位回归")
+    parser.add_argument("--no-dedupe", action="store_true",
+                        help="不合并内容完全相同的用例")
     parser.add_argument("--probes-only", action="store_true")
     parser.add_argument("--skip-probes", action="store_true")
     args = parser.parse_args()
 
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    print(f">>> 输出目录: {OUT_ROOT}")
     if not args.skip_probes:
         print(">>> P0 探针：参数辨识 / 表-FMU 一致性 / 数据契约 / DP 计算量")
         started = time.time()
@@ -626,6 +960,13 @@ def main() -> int:
         return 0
 
     cases = build_cases()
+    if args.set and args.set != "X":
+        wanted = set(CASE_SETS[args.set])
+        cases = [c for c in cases if c["id"] in wanted]
+        missing = wanted - {c["id"] for c in cases}
+        if missing:
+            print(f"[错误] 用例集 {args.set} 中有未知用例: {sorted(missing)}")
+            return 2
     if args.only:
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
         cases = [c for c in cases if c["id"] in wanted]
@@ -634,40 +975,84 @@ def main() -> int:
             print(f"[错误] 未知用例: {sorted(missing)}")
             return 2
     keep = {x.strip() for x in args.keep_csv.split(",") if x.strip()}
+    subset = bool(args.set or args.only)
 
-    workers = args.workers or max(1, min(6, (os.cpu_count() or 2) - 1))
-    print(f">>> 用例 {len(cases)} 个，并行 {workers} 进程，每个 {STOP_H:.0f}h")
+    if args.exact:
+        for case in cases:
+            case["weather_hold_s"] = 0.0
+    if args.incremental:
+        for case in cases:
+            case["_skip_if_cached"] = True
+
+    full_order = [c["id"] for c in build_cases()]
+    all_cases = {c["id"]: c for c in build_cases()}
+    alias: dict[str, str] = {}
+    if not args.no_dedupe:
+        cases, alias = dedupe_cases(cases)
+        if alias:
+            print(f">>> 去重：{len(alias)} 个用例与已有用例等价（{', '.join(sorted(alias))}）")
+
+    workers = args.workers or max(1, os.cpu_count() or 2)
+    print(f">>> 用例 {len(cases)} 个，并行 {workers} 进程，每个 {STOP_H:.0f} h，"
+          f"天气保持 {cases[0].get('weather_hold_s', DEFAULT_WEATHER_HOLD_S):.0f} s"
+          if cases else ">>> 无待跑用例")
     started = time.time()
     rows: list[dict] = []
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(run_case, case, case["id"] in keep, args.plot): case
-                   for case in cases}
-        for done, future in enumerate(as_completed(futures), 1):
-            case = futures[future]
-            try:
-                row = future.result()
-            except Exception as exc:                           # noqa: BLE001
-                row = {"id": case["id"], "group": case["group"],
-                       "title": case["title"], "status": "worker_error",
-                       "error": f"{type(exc).__name__}: {exc}"}
-            rows.append(row)
-            state = row.get("status")
-            extra = ""
-            if state == "ok":
-                extra = (f"t_reach={row['t_reach_h']}h energy={row['energy_kWh']:.1f}kWh "
-                         f"cost={row['cost_yuan']:.1f}元 band={row['band_ratio']:.2f}")
-            elif row.get("error"):
-                extra = row["error"][:70]
-            print(f"[{done:2d}/{len(cases)}] {row['id']:<14} {state:<15} {extra}")
+    if cases:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(run_case, case, case["id"] in keep, args.plot): case
+                       for case in cases}
+            for done, future in enumerate(as_completed(futures), 1):
+                case = futures[future]
+                try:
+                    row = future.result()
+                except Exception as exc:                       # noqa: BLE001
+                    row = {"id": case["id"], "group": case["group"],
+                           "title": case["title"], "status": "worker_error",
+                           "error": f"{type(exc).__name__}: {exc}"}
+                rows.append(row)
+                state = row.get("status")
+                extra = ""
+                if state == "ok":
+                    extra = (f"t_reach={row['t_reach_h']}h energy={row['energy_kWh']:.1f}kWh "
+                             f"cost={row['cost_yuan']:.1f}元 band={row['band_ratio']:.2f}")
+                    if row.get("cached"):
+                        extra += " [cached]"
+                elif row.get("error"):
+                    extra = row["error"][:70]
+                print(f"[{done:2d}/{len(cases)}] {row['id']:<22} {state:<15} {extra}")
 
-    order = {c["id"]: i for i, c in enumerate(cases)}
+    # 重复用例沿用代表用例的指标（只换 id/group/title）
+    by_id = {row["id"]: row for row in rows}
+    for dup, ref in alias.items():
+        if ref in by_id:
+            row = dict(by_id[ref], id=dup,
+                       group=all_cases[dup]["group"], title=all_cases[dup]["title"],
+                       alias_of=ref)
+            rows.append(row)
+            by_id[dup] = row
+
+    order = {cid: i for i, cid in enumerate(full_order)}
     rows.sort(key=lambda r: order.get(r["id"], 999))
     summary = pd.DataFrame(rows)
+
+    merge = args.merge or (subset and not args.no_merge)
+    previous = _load_previous_summary() if merge else None
+    if previous is not None:
+        kept = previous[~previous["id"].isin(summary["id"])]
+        merged = pd.concat([kept, summary], ignore_index=True)
+        rank = {cid: i for i, cid in enumerate(full_order)}
+        merged["_o"] = merged["id"].map(lambda x: rank.get(x, 999))
+        summary = merged.sort_values("_o").drop(columns="_o").reset_index(drop=True)
+        print(f">>> 合并进已有 summary.csv（本次 {len(rows)} 行 + 保留 {len(kept)} 行）")
+
     summary = _finalize(summary)
     summary_path = OUT_ROOT / "summary.csv"
     summary.to_csv(summary_path, index=False, encoding="utf-8-sig")
     ok = int((summary["status"] == "ok").sum())
-    print(f"\n>>> 完成 {len(rows)} 个用例（成功 {ok}），用时 {(time.time() - started) / 60:.1f} min")
+    if cases:
+        print(f"\n>>> 完成 {len(rows)} 个用例（成功 {ok}/{len(summary)}，"
+              f"用时 {(time.time() - started) / 60:.1f} min）")
     print(f">>> 汇总表: {summary_path}")
     return 0
 

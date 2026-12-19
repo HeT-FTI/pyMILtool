@@ -4,6 +4,15 @@ __pycache__/
 # Dymola FMU 运行时会在当前目录写入该最终状态文件（每次仿真重新生成，非工程资产）
 dsfinal.txt
 
-# �����������ֻ�������ܱ�
-results/sweep/*
-!results/sweep/summary.csv
+# ── 仿真/测试产物：不进 git ───────────────────────────────────────────────
+# results/ 下所有东西都是跑出来的（逐时 CSV、日志、指标、图、_data 变体、
+# dsfinal 快照），随时可用 tests/run_aipump_sweep.py 复现。
+# 只保留两类需要人读、且体积极小的东西：
+#   * summary.csv —— 汇总表
+#   * *.md        —— 测试报告
+# 注意：git 无法 re-include 被排除目录里的文件，所以必须先用
+# "!results/**/" 把各级目录放回来，再逐个白名单文件。
+results/**
+!results/**/
+!results/**/summary.csv
+!results/**/*.md

@@ -3,7 +3,7 @@ FMU Block：把 FMI 2.0 Co-Simulation 模型接入仿真图
 
 底层复用 core/fmu_adapter.py，本类只负责"配置 -> 端口校验 -> 单步调度"的翻译。
 """
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ..fmu_adapter import FMUAdapter
 from ..signals import parse_signal
@@ -36,6 +36,8 @@ class FmuBlock(Block):
 
         self._adapter: FMUAdapter = None
         self._written: Dict[str, float] = {}
+        self._out_cache: Optional[Dict[str, float]] = None
+        self._stepped = False
 
     # ------------------------------------------------------------------
     def initialize(self, start_time: float, stop_time: float) -> None:
@@ -46,6 +48,8 @@ class FmuBlock(Block):
         self._adapter.initialize(start_time=start_time, stop_time=stop_time,
                                  initial_values=self.init_values)
         self._written = {}
+        self._out_cache = None
+        self._stepped = False
 
     def _validate_ports(self) -> None:
         """在初始化前校验端口名，报错时直接给出 FMU 的实际变量清单"""
@@ -84,10 +88,28 @@ class FmuBlock(Block):
     def do_step(self, t: float, dt: float) -> None:
         if not self._adapter.do_step(current_time=t, step_size=dt):
             raise RuntimeError(f"[{self.name}] FMU doStep 失败 (t={t:g}s, dt={dt:g}s)")
+        self._stepped = True
+        self._out_cache = None
 
     def get_outputs(self) -> Dict[str, float]:
-        raw = self._adapter.get_real(list(self.output_map.values()))
-        return {port: float(raw[var]) for port, var in self.output_map.items()}
+        return dict(self._fetch_outputs())
+
+    def raw_outputs(self) -> Dict[str, float]:
+        return self._fetch_outputs()
+
+    def _fetch_outputs(self) -> Dict[str, float]:
+        # doStep 之后输出在下一个 doStep 前不变（结果列每步会读多次，一次
+        # getReal 约 4 µs），因此缓存到下一次 doStep。首步之前不缓存：Dymola
+        # FMU 在「只写了输入、还没 doStep」时连续 getReal 会给出漂移值，
+        # 缓存会把 t=0 那一行固定成其中某个中间值。
+        if not self._stepped:
+            raw = self._adapter.get_real(list(self.output_map.values()))
+            return {port: float(raw[var]) for port, var in self.output_map.items()}
+        if self._out_cache is None:
+            raw = self._adapter.get_real(list(self.output_map.values()))
+            self._out_cache = {port: float(raw[var])
+                               for port, var in self.output_map.items()}
+        return self._out_cache
 
     def terminate(self) -> None:
         if self._adapter is not None:

@@ -96,12 +96,16 @@ import pathlib
 import sys
 import time
 
+import numpy as np
+
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import link    # noqa: E402  链路/寄存器/日志/故障上报
 import pool    # noqa: E402
+import pool_installation  # noqa: E402  室内/室外辨识(纯函数)
+import pool_model  # noqa: E402  M2 双状态散热模型(LOSS_MODEL_DEFAULT)
 import pump    # noqa: E402
 import sim     # noqa: E402  仿真器进程接口(start / stop / set_time_step)
 
@@ -147,14 +151,37 @@ WARMUP_FULL_POWER_MIN = 60.0         # 开机满频运行多少分钟, 之后才
 WARMUP_MIN_ALLOWED_MIN = 60.0    # 下限(分钟): 小于 1 小时没有意义(1h 窗口需要完整温差)
 WARMUP_FULL_POWER_H = WARMUP_FULL_POWER_MIN / 60.0   # 分钟换算成小时(内部用: 1050 下限/日志)
 
+# ---- 散热模型选择 ----
+# m2     : 水体 + 池壁双状态（pool_model.py，默认；含降雨/辐照/风/湿度的物理响应）
+# legacy : 0 维单状态（pool.py），仅用于逐位复现 2026-11-30 之前的历史结果
+LOSS_MODEL_DEFAULT = "m2"
+CLOUD_FRAC_DEFAULT = pool.CLOUD_FRAC_DEFAULT
+
 # ---- k_loss 在线校正 ----
 K_LOSS_INIT = 1.0          # 模型初值(预热结束后即被校正，每个标定窗口更新一次)
-CALIBRATION_WINDOW_H = 1.0         # 用过去过久时间的窗口进行散热系数更新
+CALIBRATION_WINDOW_H = 12.0         # 滚动窗口长度 h(2026-11-30 决策: 12h)
 K_LOSS_MIN = 0.2
 K_LOSS_MAX = 5.0
-CALIBRATION_SMOOTH_WEIGHT = 0.7            # 校正后采用 0.7 x 新值 + 0.3 x 上次
-CALIBRATION_MIN_LOSS_WH = 50.0             # 散热量<50wh丢弃数据
-CALIBRATION_MIN_RISE_C = 0.1              # 温升<0.1°C丢弃数据
+CALIBRATION_SMOOTH_WEIGHT = 0.7            # 仅 legacy 模式: 0.7 x 新值 + 0.3 x 上次
+CALIBRATION_MIN_LOSS_WH = 50.0             # legacy 门限: 名义散热 < 50Wh 丢弃
+CALIBRATION_MIN_RISE_C = 0.1               # legacy 门限: 温升 < 0.1°C 丢弃
+CALIBRATION_MIN_INTERVALS = 6              # window_ls: 最少有效区间数
+CALIBRATION_MIN_LOSS_KWH = 1.0             # window_ls: 名义散热总量下限
+CALIBRATION_MIN_EXCITATION = 0.03          # window_ls: std(E_loss)/mean(E_loss) 下限
+CALIBRATION_MIN_EXCITATION_BIAS = 0.30     # window_ls: 低于该激励不拟合截距 b
+CALIBRATION_MAX_REL_SE = 0.30              # window_ls: k_se/k 超过即不采纳
+CALIBRATION_MAX_STEP_FRAC = 0.20           # window_ls: 单步 |Δk|/k 上限
+CALIBRATION_STALE_H = 24.0                 # window_ls: 无有效窗口告警阈值
+
+# ---- 安装环境/可行性 ----
+DEFAULT_ROOM_OFFSET_C = 5.0    # 室内池边空气 = 1206 + 5K(2026-11-30 决策 Q10=B)
+DEFAULT_INDOOR_RH = 0.60       # 无室内湿度传感器
+FEASIBILITY_MARGIN_C = 0.3     # 可行性判定在容差外再留 0.3C
+INFEASIBLE_CONFIRM_STEPS = 2   # 连续 2 个周期判不可行才停机
+INSTALL_SWITCH_CONFIRM = 2     # 辨识结论连续 2 次一致才切换
+INSTALL_LATCH_H = 72.0         # 切换后锁存时长 h
+CAPACITY_RATIO_MIN = 0.5       # 预热辨识 C 与配置 C 的容许比值
+CAPACITY_RATIO_MAX = 2.0
 
 # ---- 水物性/模型常数(固定物理常数) ----
 WATER_CP_J_PER_KGK = 4186.0
@@ -202,10 +229,100 @@ def read_and_check_settings() -> dict:
     cap = pool_area_m2 * pool_depth_m * WATER_DENSITY_KG_PER_L * WATER_CP_J_PER_KGK * 1000.0
     settings["ai_enabled"] = ai_enable
     settings["heat_capacity_j_per_k"] = cap
+    apply_model_defaults(settings)
     link.log("SET", "配置检查通过: AI使能=%d 目标=%.0fC 到温预算=%.0fh 面积=%.1fm2"
-                    " 深度=%.2fm 热容=%.3eJ/K"
-             % (ai_enable, target_c, requested_hours, pool_area_m2, pool_depth_m, cap))
+                    " 深度=%.2fm 热容=%.3eJ/K 安装环境=%s 保温盖=%d"
+             % (ai_enable, target_c, requested_hours, pool_area_m2, pool_depth_m, cap,
+                settings["installation_mode"], settings["covered"]))
     return settings
+
+
+def apply_model_defaults(settings: dict) -> dict:
+    """补齐散热模型/标定/辨识的缺省项(原地修改并返回)。
+
+    生产路径 read_and_check_settings() 只用协议量, 模型参数取这里的缺省值;
+    MIL 适配器在构造时覆盖同名键, 因此两侧共用同一套取数逻辑。
+    """
+    defaults = {
+        "installation_mode": "auto",
+        "installation": pool.INSTALL_OUTDOOR,
+        "room_offset_c": DEFAULT_ROOM_OFFSET_C,
+        "indoor_rh": DEFAULT_INDOOR_RH,
+        "wind_shelter": 1.0,
+        "indoor_solar_fraction": 0.0,
+        "t_wall_offset_k": 0.0,
+        "solar_absorptivity": pool.LOSS_SOLAR_ABSORPTIVITY,
+        "cloud_frac": pool.CLOUD_FRAC_DEFAULT,
+        "t_soil_c": pool.T_SOIL_C_DEFAULT,
+        "covered": 0,
+        "calibration_mode": "window_ls",
+        "feasibility_margin_c": FEASIBILITY_MARGIN_C,
+        "infeasible_confirm_steps": INFEASIBLE_CONFIRM_STEPS,
+        "capacity_check": "warn",
+        "k_loss_se": 0.0,
+        "q_bias_w": 0.0,
+        "q_bias_max_frac": 0.20,
+        "calibration_min_dt_c": 0.02,
+    }
+    for key, value in defaults.items():
+        settings.setdefault(key, value)
+    if settings.get("installation_mode") == "indoor":
+        settings["installation"] = pool.INSTALL_INDOOR
+    elif settings.get("installation_mode") == "outdoor":
+        settings["installation"] = pool.INSTALL_OUTDOOR
+    return settings
+
+
+def pool_air(env: dict, settings: dict) -> dict:
+    """把热泵环境(1206/预报)换算成池边空气; 室内/室外唯一分叉点。"""
+    return pool.air_conditions(
+        env["t_env"], env["rh"], env["wind_ms"], env["rain_mm_h"],
+        env.get("solar_w_m2", 0.0),
+        installation=int(settings.get("installation", pool.INSTALL_OUTDOOR)),
+        room_offset_c=float(settings.get("room_offset_c", DEFAULT_ROOM_OFFSET_C)),
+        indoor_rh=float(settings.get("indoor_rh", DEFAULT_INDOOR_RH)))
+
+
+def pool_terms(t_water: float, env: dict, settings: dict,
+               area_m2: float, depth_m: float) -> dict:
+    """按当前安装环境算分通道散热(k=1, 不含 solar 缩放)。
+
+    `settings["loss_model"]` 选实现：
+      "m2"（默认）—— 水体 + 池壁双状态（pool_model.py），池壁温度取
+                     `settings["t_wall_c"]`（缺省用参数里的 t_wall0_c）；
+      "legacy"    —— 0 维单状态（pool.py），用于逐位复现历史结果。
+    """
+    air = pool_air(env, settings)
+    common = dict(solar_w_m2=air["solar_w_m2"],
+                  installation=int(settings.get("installation",
+                                                pool.INSTALL_OUTDOOR)),
+                  covered=int(settings.get("covered", 0)),
+                  wind_shelter=float(settings.get("wind_shelter", 1.0)),
+                  indoor_solar_fraction=float(
+                      settings.get("indoor_solar_fraction", 0.0)))
+    if settings.get("loss_model", LOSS_MODEL_DEFAULT) == "legacy":
+        return pool.loss_q_terms(
+            t_water, air["t_air"], air["rh"], air["wind_ms"], area_m2, depth_m,
+            cloud_frac=float(settings.get("cloud_frac", pool.CLOUD_FRAC_DEFAULT)),
+            rain_mm_h=air["rain_mm_h"],
+            t_soil_c=float(settings.get("t_soil_c", pool.T_SOIL_C_DEFAULT)),
+            t_wall_offset_k=float(settings.get("t_wall_offset_k", 0.0)),
+            solar_absorptivity=float(settings.get("solar_absorptivity",
+                                                  pool.LOSS_SOLAR_ABSORPTIVITY)),
+            **common)
+    return pool_model.loss_q_terms(
+        t_water, air["t_air"], air["rh"], air["wind_ms"], area_m2, depth_m,
+        float(settings.get("cloud_frac", CLOUD_FRAC_DEFAULT)),
+        air["rain_mm_h"],
+        settings.get("t_soil_c"),
+        t_wall=settings.get("t_wall_c"),
+        params=settings.get("m2_params"),
+        **common)
+
+
+def net_loss_w(terms: dict, k_loss: float, q_bias_w: float = 0.0) -> float:
+    """k 只乘正失热; 得热按原符号; solar 作减项; q_bias 计入失热侧。"""
+    return k_loss * terms["loss_pos"] + terms["gain_neg"] - terms["solar"] + q_bias_w
 
 
 _CYCLE_WARNED = set()
@@ -276,6 +393,7 @@ def simulate_full_power_heating(start_temp_c: float, hours: float, settings: dic
     cap = settings["heat_capacity_j_per_k"]
     area = settings["area_m2"]
     depth = settings["depth_m"]
+    q_bias = float(settings.get("q_bias_w", 0.0))
     dt_h = PLAN_SUBSTEP_MIN / 60.0
     t = start_temp_c
     elapsed = 0.0
@@ -283,9 +401,8 @@ def simulate_full_power_heating(start_temp_c: float, hours: float, settings: dic
         h = min(dt_h, hours - elapsed)
         env = forecast_conditions(forecast, ts_now + int(round(elapsed * 3600.0)))
         heat_w = pump.heat_q(env["t_env"], env["rh"], t, freq_hz)
-        loss_w = pool.loss_q(t, env["t_env"], env["rh"], env["wind_ms"],
-                             area, depth, 1.0, rain_mm_h=env["rain_mm_h"])
-        net_w = heat_w - k_loss * loss_w
+        terms = pool_terms(t, env, settings, area, depth)
+        net_w = heat_w - net_loss_w(terms, k_loss, q_bias)
         t = t + net_w * h * 3600.0 / cap
         elapsed += h
         if t >= target:
@@ -344,10 +461,11 @@ def plan_time_budget(start_temp_c: float, ts_now: int, elapsed_hours: float, set
 
 
 def make_sample(frame: dict, env: dict) -> dict:
-    """把一帧实时量整理成 k_loss 校正用的采样。"""
+    """把一帧实时量整理成 k_loss 校正/安装辨识用的采样。"""
     return {"ts": frame["ts"], "t_water": frame["t_water"],
             "t_env": frame["t_env"], "rh": env["rh"],
             "wind_ms": env["wind_ms"], "rain_mm_h": env["rain_mm_h"],
+            "solar_w_m2": env.get("solar_w_m2", 0.0),
             "freq": frame["freq_hz"]}
 
 
@@ -449,16 +567,46 @@ def prepare_before_loop() -> dict:
     prices, anchor = link.read_prices(frame["ts"])
     forecast = link.read_forecasts(frame["ts"])
 
-    # ---- 4) k_loss 校准: 只用最后一个小时(CALIBRATION_WINDOW_H)的采样 ----
+    # ---- 4) k_loss 校准: 用滚动窗口(默认 12h)做最小二乘 ----
     window = last_window_samples(samples, frame["ts"], CALIBRATION_WINDOW_H)
     info = estimate_k_loss(window, settings, K_LOSS_INIT)
-    state["k_loss"] = info["k"]
-    link.log("CALIB", "k_loss 校准(启动): %d 个采样/%.2fh, 模型制热 %.2fkWh,"
-                      " 水体实存 %.2fkWh, 名义散热 %.2fkWh, k_raw=%.3f,"
-                      " 采用 %.3f(初值 %.3f)"
-             % (info["n"], info["span_h"], info["e_in_wh"] / 1000.0,
+    if info["ok"]:
+        state["k_loss"] = info["k"]
+        state["k_loss_se"] = info["k_se"]
+        state["q_bias_w"] = info["q_bias"]
+        state["k_loss_stale_h"] = 0.0
+    elif settings.get("calibration_policy", "strict") == "strict":
+        link.fail(FAULT_MODEL, "k_loss 校准(启动)不可用: %s" % info["reason"])
+    else:
+        link.log("WARN", "k_loss 校准(启动)不可用, 沿用初值 %.3f: %s"
+                 % (state["k_loss"], info["reason"]))
+    settings["q_bias_w"] = state["q_bias_w"]
+    settings["k_loss_se"] = state["k_loss_se"]
+    link.log("CALIB", "k_loss 校准(启动): %s, %d 个采样/%.2fh, 模型制热 %.2fkWh,"
+                      " 水体实存 %.2fkWh, 名义散热 %.2fkWh, 太阳 %.2fkWh,"
+                      " k_raw=%.3f se=%.3f, 采用 %.3f(初值 %.3f), q_bias=%.0fW"
+             % ("有效" if info["ok"] else "无效(" + info["reason"] + ")",
+                info["n"], info["span_h"], info["e_heat_wh"] / 1000.0,
                 info["e_meas_wh"] / 1000.0, info["e_loss_wh"] / 1000.0,
-                info["k_raw"], info["k"], K_LOSS_INIT))
+                info["e_solar_wh"] / 1000.0, info["k_raw"], info["k_se"],
+                state["k_loss"], K_LOSS_INIT, state["q_bias_w"]))
+
+    # ---- 4b) 容量一致性: 预热段反解 C, 与 area*depth*rho*cp 比对 ----
+    capacity = estimate_capacity(samples, settings)
+    state["capacity_ratio"] = capacity["ratio"]
+    link.log("CALIB", "热容核对: 预热段反解 %.3fkWh/K, 配置 %.3fkWh/K, 比值 %.2f"
+             % (capacity["c_j_per_k"] / 3.6e6,
+                capacity["c_config_j_per_k"] / 3.6e6, capacity["ratio"]))
+    if not capacity["ok"]:
+        msg = ("热容/几何不一致: area=%.1fm2 depth=%.2fm 对应 %.3fkWh/K,"
+               " 预热段实测 %.3fkWh/K, 比值 %.2f 超出 [%.1f, %.1f]"
+               % (settings["area_m2"], settings["depth_m"],
+                  capacity["c_config_j_per_k"] / 3.6e6,
+                  capacity["c_j_per_k"] / 3.6e6, capacity["ratio"],
+                  CAPACITY_RATIO_MIN, CAPACITY_RATIO_MAX))
+        if settings.get("capacity_check", "warn") == "error":
+            link.fail(FAULT_CONFIG, msg)
+        link.log("WARN", msg)
 
     # ---- 5) 满频加热时间 + 6) 规划预算 ----
     info = plan_time_budget(frame["t_water"], frame["ts"], elapsed_hours,
@@ -511,67 +659,251 @@ def last_window_samples(samples: list, ts_now: int, window_h: float) -> list:
     return samples[start:]
 
 
-def estimate_k_loss(samples: list, settings: dict, previous_factor: float) -> dict:
-    """用历史采样做能量平衡, 反解散热修正系数 k_loss。
+def _window_energies(samples: list, settings: dict) -> dict:
+    """把一个窗口内所有区间累加成能量项(k=1, 不含 solar 缩放)。
 
-        raw_factor = (Σ Q_model*dt - C*ΔT) / Σ Q_loss(k=1)*dt
-
-    任何一项不成立都直接终止, 不沿用旧值:
-    样本 < 2 / dt <= 0 / |ΔT| < 0.05C / 名义散热 < 50Wh / k 越界。
+    索引约定与旧实现一致: 区间 [a, b] 用 b 时刻的运行频率。
+    单区间 |ΔT| 低于测量分辨率时跳过: 稳态/回差循环里 dT 只有 0.02~0.03C,
+    与 0.01C 量化同量级, 直接进最小二乘会让 k 被热表偏差主导。
     """
-    if len(samples) < 2:
-        link.fail(FAULT_MODEL, "k_loss 校正样本不足: 只有 %d 个(至少需要 2 个)"
-                  % len(samples))
     cap = settings["heat_capacity_j_per_k"]
     area = settings["area_m2"]
     depth = settings["depth_m"]
-    e_in = 0.0
+    min_dt = float(settings.get("calibration_min_dt_c", 0.02))
+    e_heat = 0.0
     e_loss = 0.0
+    e_solar = 0.0
+    e_gain = 0.0
     span_s = 0.0
+    intervals = []
     for i in range(len(samples) - 1):
         a = samples[i]
         b = samples[i + 1]
         dt = float(b["ts"] - a["ts"])
         if dt <= 0.0:
-            link.fail(FAULT_MODEL, "k_loss 校正采样时间不递增: %d -> %d"
-                      % (a["ts"], b["ts"]))
-        # 采样是在每个控制步**开始**时取的, 所以区间 [a, b] 内真正在跑的是
-        # b 时刻测到的运行频率(命令在整个控制步内保持不变)。梯形积分必须用
-        # 这一个频率: 若两端各用各自频率, a 端还是上一步的旧命令(甚至是 0Hz),
-        # 会让模型制热量严重偏小, 反解出的 raw_factor 甚至为负。
+            continue
+        d_water = float(b["t_water"] - a["t_water"])
+        if abs(d_water) < min_dt:
+            continue
         freq = b["freq"]
         q0 = pump.heat_q(a["t_env"], a["rh"], a["t_water"], freq)
         q1 = pump.heat_q(b["t_env"], b["rh"], b["t_water"], freq)
-        l0 = pool.loss_q(a["t_water"], a["t_env"], a["rh"], a["wind_ms"],
-                         area, depth, 1.0, rain_mm_h=a["rain_mm_h"])
-        l1 = pool.loss_q(b["t_water"], b["t_env"], b["rh"], b["wind_ms"],
-                         area, depth, 1.0, rain_mm_h=b["rain_mm_h"])
-        e_in += 0.5 * (q0 + q1) * dt
-        e_loss += 0.5 * (l0 + l1) * dt
+        t0 = pool_terms(a["t_water"], a, settings, area, depth)
+        t1 = pool_terms(b["t_water"], b, settings, area, depth)
+        l_pos = 0.5 * (t0["loss_pos"] + t1["loss_pos"]) * dt
+        l_gain = 0.5 * (t0["gain_neg"] + t1["gain_neg"]) * dt
+        l_solar = 0.5 * (t0["solar"] + t1["solar"]) * dt
+        if l_pos < 0.2 * abs(l_gain):
+            continue                      # 净得热区间: 没有可辨识的失热对象
+        h = 0.5 * (q0 + q1) * dt
+        d_water = float(b["t_water"] - a["t_water"])
+        e_heat += h
+        e_loss += l_pos
+        e_gain += l_gain
+        e_solar += l_solar
         span_s += dt
+        intervals.append({"L": l_pos, "dt": dt, "H": h, "S": l_solar,
+                          "G": l_gain, "dT": d_water})
+    return {"e_heat": e_heat, "e_loss": e_loss, "e_gain": e_gain,
+            "e_solar": e_solar, "span_s": span_s, "intervals": intervals,
+            "d_water": (samples[-1]["t_water"] - samples[0]["t_water"])
+            if len(samples) >= 2 else 0.0,
+            "capacity": cap}
 
-    d_water = samples[-1]["t_water"] - samples[0]["t_water"]
-    e_meas = cap * d_water
-    if abs(d_water) < CALIBRATION_MIN_RISE_C:
-        link.fail(FAULT_MODEL, "k_loss 校正不可用: 整段水温只变了 %.3fC < %.2fC"
-                  % (d_water, CALIBRATION_MIN_RISE_C))
+
+def _estimate_k_legacy(window: dict, settings: dict,
+                       previous_factor: float) -> dict:
+    """旧口径: 单点能量平衡 + 0.7/0.3 平滑(保留用于回归对照)。"""
+    # cap*ΔT = E_heat + E_solar - k*E_loss_pos + E_gain_neg
+    #         (E_gain_neg < 0 表示环境在加热水体, 移到左边即减去它)
+    e_in = window["e_heat"] + window["e_solar"] - window["e_gain"]
+    e_loss = window["e_loss"]
+    e_meas = window["capacity"] * window["d_water"]
+    if abs(window["d_water"]) < CALIBRATION_MIN_RISE_C:
+        return {"ok": False,
+                "reason": "整段水温只变了 %.3fC < %.2fC"
+                          % (window["d_water"], CALIBRATION_MIN_RISE_C)}
     if abs(e_loss) < CALIBRATION_MIN_LOSS_WH * 3600.0:
-        link.fail(FAULT_MODEL, "k_loss 校正不可用: 名义散热只有 %.1fWh < %.0fWh"
-                  % (e_loss / 3600.0, CALIBRATION_MIN_LOSS_WH))
-    raw_factor = (e_in - e_meas) / e_loss
-    if raw_factor <= 0.0:
-        link.fail(FAULT_MODEL, "k_loss 反解异常: k_raw=%.3f <= 0" % raw_factor)
-    checked_factor = link.check_data(raw_factor, K_LOSS_MIN, K_LOSS_MAX,
-                           FAULT_MODEL, "k_loss 反解值")
-    return {
-        "k": CALIBRATION_SMOOTH_WEIGHT * checked_factor + (1.0 - CALIBRATION_SMOOTH_WEIGHT) * previous_factor,
-        "k_raw": raw_factor,
-        "e_in_wh": e_in / 3600.0,
-        "e_meas_wh": e_meas / 3600.0,
-        "e_loss_wh": e_loss / 3600.0,
-        "n": len(samples),
-        "span_h": span_s / 3600.0,
-    }
+        return {"ok": False,
+                "reason": "名义散热只有 %.1fWh < %.0fWh"
+                          % (e_loss / 3600.0, CALIBRATION_MIN_LOSS_WH)}
+    raw = (e_in - e_meas) / e_loss
+    if raw <= 0.0:
+        return {"ok": False, "reason": "k_raw=%.3f <= 0" % raw}
+    if not (K_LOSS_MIN <= raw <= K_LOSS_MAX):
+        return {"ok": False, "reason": "k_raw=%.3f 超出 [%.1f, %.1f]"
+                                       % (raw, K_LOSS_MIN, K_LOSS_MAX)}
+    k = (CALIBRATION_SMOOTH_WEIGHT * raw
+         + (1.0 - CALIBRATION_SMOOTH_WEIGHT) * previous_factor)
+    return {"ok": True, "reason": "", "k": k, "k_raw": raw, "k_se": 0.0,
+            "q_bias": 0.0}
+
+
+def _limit_k_step(k_raw: float, previous_factor: float) -> float:
+    """把一次标定结果限制在上一次的 ±MAX_STEP_FRAC 以内。"""
+    if previous_factor > 0.0 and math.isfinite(k_raw):
+        step = CALIBRATION_MAX_STEP_FRAC * previous_factor
+        if abs(k_raw - previous_factor) > step:
+            k_raw = previous_factor + math.copysign(step, k_raw - previous_factor)
+    return min(max(k_raw, K_LOSS_MIN), K_LOSS_MAX)
+
+
+def _estimate_k_ls(window: dict, settings: dict,
+                   previous_factor: float) -> dict:
+    """滚动窗口最小二乘: C*ΔT = E_heat + E_solar - k*E_loss_pos + b*Δt。"""
+    intervals = window["intervals"]
+    n = len(intervals)
+    if n < CALIBRATION_MIN_INTERVALS:
+        return {"ok": False, "reason": "有效区间 %d < %d"
+                                       % (n, CALIBRATION_MIN_INTERVALS)}
+    total_loss = window["e_loss"]
+    if total_loss < CALIBRATION_MIN_LOSS_KWH * 3.6e6:
+        return {"ok": False, "reason": "名义散热 %.2fkWh < %.1fkWh"
+                                       % (total_loss / 3.6e6,
+                                          CALIBRATION_MIN_LOSS_KWH)}
+    mean_loss = total_loss / n
+    var = sum((it["L"] - mean_loss) ** 2 for it in intervals) / n
+    excitation = math.sqrt(var) / mean_loss if mean_loss > 0.0 else 0.0
+    if excitation < CALIBRATION_MIN_EXCITATION:
+        return {"ok": False, "reason": "散热激励不足 std/mean=%.2f < %.2f"
+                                       % (excitation, CALIBRATION_MIN_EXCITATION)}
+    if window["e_loss"] < abs(window["e_gain"]):
+        # k 只定义在"净失热"工况: 水温低于环境时模型通道大多变成得热,
+        # k 乘出来的东西没有物理意义, 硬标会跑到上限 (实测 5.0)。
+        return {"ok": False, "reason": "净得热窗口(失热 %.2fkWh < 得热 %.2fkWh)"
+                                       % (window["e_loss"] / 3.6e6,
+                                          abs(window["e_gain"]) / 3.6e6)}
+
+    # 单位换算到 kWh / h, 避免 J 量级带来的数值病态
+    cap = window["capacity"]
+    xs = [it["L"] / 3.6e6 for it in intervals]
+    ds = [it["dt"] / 3600.0 / 1000.0 for it in intervals]     # h/1000
+    ys = [(it["H"] + it["S"] - it["G"] - cap * it["dT"]) / 3.6e6
+          for it in intervals]
+
+    s11 = sum(v * v for v in xs)
+    s12 = -sum(a * d for a, d in zip(xs, ds))
+    s22 = sum(d * d for d in ds)
+    t1 = sum(a * y for a, y in zip(xs, ys))
+    t2 = -sum(d * y for d, y in zip(ds, ys))
+    det = s11 * s22 - s12 * s12
+
+    use_bias = True
+    bias_corr = 0.0
+    if n > 1 and s11 > 0.0:
+        mean_x = sum(xs) / n
+        mean_d = sum(ds) / n
+        cov = sum((a - mean_x) * (d - mean_d) for a, d in zip(xs, ds))
+        vx = sum((a - mean_x) ** 2 for a in xs)
+        vd = sum((d - mean_d) ** 2 for d in ds)
+        if vx > 0.0 and vd > 0.0:
+            bias_corr = abs(cov) / math.sqrt(vx * vd)
+    if (abs(det) <= 1e-18 or s11 <= 0.0
+            or excitation < CALIBRATION_MIN_EXCITATION_BIAS
+            or bias_corr >= 0.98):
+        # 1 h 定步长下截距列近似常数, 与 L 高度共线: 激励小的时候 (k, b) 根本
+        # 分不开, se/k 会放大到 1~2. 此时退化为过原点单参数 (等价于"在窗口
+        # 工作点上求局部比例"), 而不是硬塞一个不可辨识的截距再被它否掉.
+        use_bias = False
+        k = t1 / s11 if s11 > 0.0 else float("nan")
+        b = 0.0
+    else:
+        k = (t1 * s22 - t2 * s12) / det
+        b = (s11 * t2 - s12 * t1) / det
+
+    mean_heat_w = abs(sum(it["H"] / it["dt"] for it in intervals) / n)
+    bias_limit = float(settings.get("q_bias_max_frac", 0.20)) * mean_heat_w
+    if use_bias and bias_limit > 0.0 and abs(b) > bias_limit:
+        # 截距越界说明"模型结构解释不了这段数据"(例如 plant 只有 UA 导热,
+        # 而模型还有蒸发/辐射/土壤)。此时强行把差额塞进 k 会让 k 逐年漂移,
+        # 应当拒绝本次窗口, 保持上一次有置信度的值。
+        return {"ok": False,
+                "reason": "截距 b=%.0fW 超过制热功率的 %.0f%%(模型结构不匹配)"
+                          % (b, float(settings.get("q_bias_max_frac", 0.20)) * 100.0)}
+
+    resid = [(k * x - b * (-d) - y) for x, d, y in zip(xs, ds, ys)]
+    rss = sum(r * r for r in resid)
+    dof = n - (2 if use_bias else 1)
+    sigma2 = rss / dof if dof > 0 else float("inf")
+    if use_bias and abs(det) > 1e-18:
+        se = math.sqrt(max(sigma2 * s22 / det, 0.0))
+    else:
+        se = math.sqrt(max(sigma2 / s11, 0.0)) if s11 > 0.0 else float("inf")
+
+    if not math.isfinite(k) or not (K_LOSS_MIN <= k <= K_LOSS_MAX):
+        return {"ok": False, "reason": "k=%.3f 超出 [%.1f, %.1f]"
+                                       % (k, K_LOSS_MIN, K_LOSS_MAX)}
+    if not math.isfinite(se) or (se / k if k else 1.0) > CALIBRATION_MAX_REL_SE:
+        return {"ok": False, "reason": "k 的置信区间过大 se/k=%.2f > %.2f"
+                                       % (se / k if k else float("inf"),
+                                          CALIBRATION_MAX_REL_SE)}
+
+    k_new = _limit_k_step(k, previous_factor)
+    if not (K_LOSS_MIN <= k_new <= K_LOSS_MAX):
+        k_new = min(max(k_new, K_LOSS_MIN), K_LOSS_MAX)
+    return {"ok": True, "reason": "", "k": k_new, "k_raw": k, "k_se": se,
+            "q_bias": b if use_bias else 0.0, "excitation": excitation}
+
+
+def estimate_k_loss(samples: list, settings: dict, previous_factor: float) -> dict:
+    """用历史采样反解散热修正系数 k_loss。
+
+    返回 dict(永不抛异常, 由调用方按 calibration_policy 决定 strict/keep_last):
+      ok / reason / k / k_raw / k_se / q_bias / n / span_h /
+      e_heat_wh / e_meas_wh / e_loss_wh / e_solar_wh
+
+    calibration_mode="window_ls"(默认) 走滚动窗口最小二乘(带截距 b 与置信区间);
+    "legacy" 复现旧口径(单点能量平衡 + 0.7/0.3 平滑), 仅用于回归对照。
+
+    window_ls 下"区间不足"一律判 ok=false 并保留旧值: 1~2 个区间的单点估计
+    不是辨识, 在 near-steady 工况下会随窗口滑动持续偏移(实测可在 10 h 内把
+    k 从 1.0 推到 3.3), 比不标定更危险。
+    """
+    window = _window_energies(samples, settings)
+    e_meas = window["capacity"] * window["d_water"]
+    base = {"n": len(window["intervals"]),
+            "span_h": window["span_s"] / 3600.0,
+            "e_heat_wh": window["e_heat"] / 3600.0,
+            "e_meas_wh": e_meas / 3600.0,
+            "e_loss_wh": window["e_loss"] / 3600.0,
+            "e_solar_wh": window["e_solar"] / 3600.0}
+
+    mode = str(settings.get("calibration_mode", "window_ls")).strip().lower()
+    if mode == "legacy":
+        result = _estimate_k_legacy(window, settings, previous_factor)
+    else:
+        result = _estimate_k_ls(window, settings, previous_factor)
+    base.update(result)
+    base.setdefault("k", previous_factor)
+    base.setdefault("k_raw", float("nan"))
+    base.setdefault("k_se", 0.0)
+    base.setdefault("q_bias", 0.0)
+    return base
+
+
+def estimate_capacity(samples: list, settings: dict) -> dict:
+    """预热段辨识热容 C: C = (E_heat + E_solar - E_loss_pos - E_gain) / ΔT。
+
+    只做一致性检查, 不替换配置热容; 目的是让"几何填错"显式暴露,
+    而不是被 k_loss 吸收(报告 F-8 / m2_small / m2_large)。
+    """
+    result = {"ok": True, "c_j_per_k": float("nan"), "ratio": float("nan"),
+              "c_config_j_per_k": settings["heat_capacity_j_per_k"],
+              "reason": "样本不足"}
+    window = _window_energies(samples, settings)
+    d_water = window["d_water"]
+    if len(samples) < 2 or abs(d_water) < CALIBRATION_MIN_RISE_C:
+        return result
+    c_est = (window["e_heat"] + window["e_solar"] - window["e_loss"] - window["e_gain"]) \
+        / d_water
+    c_cfg = settings["heat_capacity_j_per_k"]
+    if not math.isfinite(c_est) or c_est <= 0.0 or c_cfg <= 0.0:
+        result["reason"] = "反解无效"
+        return result
+    ratio = c_est / c_cfg
+    result.update({"c_j_per_k": c_est, "ratio": ratio, "reason": "",
+                   "ok": CAPACITY_RATIO_MIN <= ratio <= CAPACITY_RATIO_MAX})
+    return result
 
 
 # ================================================================ DP
@@ -588,15 +920,104 @@ def _grid_position(x: float, grid_low: float, step: float, grid_count: int):
     return i, pos - i
 
 
+# ---- 批量版（DP 热路径用）：与上面逐点版逐位等价，见 tests/smoke_test.py ----
+_PUMP_TENSOR: dict = {}
+
+
+def _pump_tensor(name: str):
+    """把 pump 的扁平表缓存成 (t_env, rh, t_water, freq) 张量，供批量插值。
+
+    pump.py 是生成文件（不得手改），这里只读它的公开常量；张量形状与行主序
+    下标 ((i_env*3+i_rh)*3+i_water)*5+i_freq 一一对应。
+    """
+    if not _PUMP_TENSOR:
+        shape = (pump.AXIS_TENV_LEN, pump.AXIS_RH_LEN,
+                 pump.AXIS_TWATER_LEN, pump.AXIS_FREQ_LEN)
+        _PUMP_TENSOR["q"] = np.asarray(pump.TBL_Q, dtype=float).reshape(shape)
+        _PUMP_TENSOR["p"] = np.asarray(pump.TBL_P, dtype=float).reshape(shape)
+        _PUMP_TENSOR["axes"] = tuple(
+            np.asarray(ax, dtype=float) for ax in
+            (pump.AX_T_ENV, pump.AX_RH, pump.AX_T_WATER, pump.AX_FREQ))
+    return _PUMP_TENSOR[name]
+
+
+def _axis_weights(ax, values):
+    """与 pump._locate 等价：返回 (下标, 局部比例)，输入先钳位到轴域。"""
+    v = np.clip(np.asarray(values, dtype=float), ax[0], ax[-1])
+    i = np.clip(np.searchsorted(ax, v, side="right") - 1, 0, len(ax) - 2)
+    i = i.astype(np.int64)
+    x0 = ax[i]
+    x1 = ax[i + 1]
+    span_ok = x1 > x0
+    span = np.where(span_ok, x1 - x0, 1.0)
+    t = np.where(span_ok, (v - x0) / span, 0.0)
+    return i, np.clip(t, 0.0, 1.0)
+
+
+def _pump_interp(tensor, t_env, rh, t_water, freq):
+    """批量 4 维多线性插值，逐点等价于 pump.heat_q / pump.heat_p。
+
+    参数可广播；freq <= 0 的位置返回 0（停机不产热不耗电），与标量版一致。
+    """
+    ax_e, ax_r, ax_w, ax_f = _pump_tensor("axes")
+    tf_scalar = np.asarray(freq, dtype=float)
+    ie, t_e = _axis_weights(ax_e, t_env)
+    ir, t_r = _axis_weights(ax_r, rh)
+    iw, t_w = _axis_weights(ax_w, t_water)
+    iff, t_f = _axis_weights(ax_f, freq)
+    ie, ir, iw, iff, t_e, t_r, t_w, t_f = np.broadcast_arrays(
+        ie, ir, iw, iff, t_e, t_r, t_w, t_f)
+    acc = np.zeros(ie.shape, dtype=float)
+    for de in (0, 1):
+        we = (1.0 - t_e) if de == 0 else t_e
+        for dr in (0, 1):
+            wr = (1.0 - t_r) if dr == 0 else t_r
+            for dw in (0, 1):
+                ww = (1.0 - t_w) if dw == 0 else t_w
+                v0 = tensor[ie + de, ir + dr, iw + dw, iff]
+                v1 = tensor[ie + de, ir + dr, iw + dw, iff + 1]
+                acc = acc + we * wr * ww * ((1.0 - t_f) * v0 + t_f * v1)
+    return np.where(tf_scalar <= 0.0, 0.0, acc)
+
+
+def _grid_frac(temps, grid_low: float, step: float, grid_count: int):
+    """_grid_position 的向量版：返回 ({下标数组}, {比例数组})。"""
+    pos = (np.asarray(temps, dtype=float) - grid_low) / step
+    i0 = np.floor(pos)
+    under = i0 < 0.0
+    over = i0 > grid_count - 2
+    index = np.clip(i0, 0.0, grid_count - 2).astype(np.int64)
+    frac = np.where(under, 0.0, pos - index)
+    frac = np.where(over, 1.0, frac)
+    return index, frac
+
+
+def _interp_axis1(table, index, frac):
+    """按行插值：table 为 (A, G)，index/frac 为 (A, G) 或 (G,)。"""
+    v0 = np.take_along_axis(table, index, axis=1)
+    v1 = np.take_along_axis(table, index + 1, axis=1)
+    return v0 * (1.0 - frac) + v1 * frac
+
+
+def _end_penalty_vec(final_temp, target: float, tol: float):
+    """_end_penalty 的向量版。"""
+    final_temp = np.asarray(final_temp, dtype=float)
+    soft = PLAN_SOFT_PENALTY * (target - final_temp)
+    hard = (PLAN_SOFT_PENALTY * tol
+            + PLAN_HARD_PENALTY * (target - tol - final_temp))
+    return np.where(final_temp >= target, 0.0,
+                    np.where(final_temp >= target - tol, soft, hard))
+
+
 def _interp_on_row(row: list, x: float, grid_low: float, step: float,
                 grid_count: int) -> float:
-    """在一行网格上线性插值。"""
+    """在一行网格上线性插值（标量版，用于单点复核）。"""
     i, frac = _grid_position(x, grid_low, step, grid_count)
     return row[i] * (1.0 - frac) + row[i + 1] * frac
 
 
 def _end_penalty(final_temp: float, target: float, tol: float) -> float:
-    """终端罚: 到温 0 罚 / 容差内软罚 / 容差外陡坡。"""
+    """终端罚: 到温 0 罚 / 容差内软罚 / 容差外陡坡（标量版）。"""
     if final_temp >= target:
         return 0.0
     if final_temp >= target - tol:
@@ -606,10 +1027,16 @@ def _end_penalty(final_temp: float, target: float, tol: float) -> float:
 
 def _simulate_stage(action_index: int, t_start: float, ts_stage: int, substeps: int,
              plan_ctx: dict, k: int):
-    """单阶段前向 Euler 积分, 返回 (阶段末温度, 阶段电费)。"""
+    """单阶段前向 Euler 积分, 返回 (阶段末温度, 阶段电费)。
+
+    标量参考实现：DP 热路径走 _simulate_stage_all()（批量版，逐位等价），
+    本函数保留给单点复核与测试。
+    """
     heat_row = plan_ctx["heat_table"][k][action_index]
     power_row = plan_ctx["power_table"][k][action_index]
     loss_row = plan_ctx["loss_table"][k]
+    gain_row = plan_ctx["gain_table"][k]
+    solar_w = plan_ctx["solar_stage"][k]
     grid_low = plan_ctx["grid_low"]
     step = plan_ctx["grid_step"]
     grid_count = plan_ctx["grid_count"]
@@ -622,48 +1049,122 @@ def _simulate_stage(action_index: int, t_start: float, ts_stage: int, substeps: 
         mid = ts_stage + int(round((s + 0.5) * sub_h * 3600.0))
         price = electricity_price(plan_ctx["prices"], plan_ctx["anchor"], mid)
         i, frac = _grid_position(t, grid_low, step, grid_count)
-        q = heat_row[i] * (1.0 - frac) + heat_row[i + 1] * frac
-        p = power_row[i] * (1.0 - frac) + power_row[i + 1] * frac
+        # 注意: heat/power 行可能是 numpy 数组, 取标量再算, 保证与批量版同序
+        q = float(heat_row[i]) * (1.0 - frac) + float(heat_row[i + 1]) * frac
+        p = float(power_row[i]) * (1.0 - frac) + float(power_row[i + 1]) * frac
         ql = loss_row[i] * (1.0 - frac) + loss_row[i + 1] * frac
-        t = t + (q - plan_ctx["k_loss"] * ql) * sub_h * 3600.0 / cap
+        qg = gain_row[i] * (1.0 - frac) + gain_row[i + 1] * frac
+        net = (q - plan_ctx["k_loss"] * ql - qg
+               + solar_w - plan_ctx.get("q_bias_w", 0.0))
+        t = t + net * sub_h * 3600.0 / cap
         if t > plan_ctx["grid_high"]:
             t = plan_ctx["grid_high"]
         cost += price * p * sub_h / 1000.0
     return t, cost
 
 
-def _build_model_tables(plan_ctx: dict) -> None:
-    """按每个阶段的预报工况预建 q/p/名义散热表。"""
+def _simulate_stage_all(t_start_c, ts_stage: int, substeps: int,
+                        plan_ctx: dict, k: int):
+    """一个阶段内「所有动作 × 所有起点温度」的批量前向 Euler。
+
+    返回 (end_temps, stage_costs)，形状 (动作数, len(t_start_c))。运算次序与
+    _simulate_stage 完全相同（float64），因此结果逐位一致。
+    """
+    heat_tab = plan_ctx["heat_table"][k]
+    power_tab = plan_ctx["power_table"][k]
+    loss_row = plan_ctx["loss_table"][k]
+    gain_row = plan_ctx["gain_table"][k]
+    solar_w = plan_ctx["solar_stage"][k]
     grid_low = plan_ctx["grid_low"]
     step = plan_ctx["grid_step"]
     grid_count = plan_ctx["grid_count"]
+    sub_h = plan_ctx["substep_hours"]
+    cap = plan_ctx["cap"]
+    k_loss = plan_ctx["k_loss"]
+    bias = plan_ctx.get("q_bias_w", 0.0)
+    grid_high = plan_ctx["grid_high"]
+    price_row = plan_ctx["price_table"][k]
+
+    t = np.repeat(np.asarray(t_start_c, dtype=float)[None, :],
+                  heat_tab.shape[0], axis=0)
+    cost = np.zeros_like(t)
+    for s in range(substeps):
+        price = price_row[s]
+        i, frac = _grid_frac(t, grid_low, step, grid_count)
+        q = _interp_axis1(heat_tab, i, frac)
+        p = _interp_axis1(power_tab, i, frac)
+        ql = loss_row[i] * (1.0 - frac) + loss_row[i + 1] * frac
+        qg = gain_row[i] * (1.0 - frac) + gain_row[i + 1] * frac
+        net = q - k_loss * ql - qg + solar_w - bias
+        t = np.minimum(t + net * sub_h * 3600.0 / cap, grid_high)
+        cost = cost + price * p * sub_h / 1000.0
+    return t, cost
+
+
+def _build_model_tables(plan_ctx: dict) -> None:
+    """按每个阶段的预报工况预建 q/p/失热/得热表 + 每阶段太阳得热标量。
+
+    loss_pos 与 gain_neg 分开: k_loss 只乘 loss_pos(见 pool 模块说明)。
+    solar 与水温无关, 按阶段存一个标量即可。
+
+    表都是 numpy 数组: heat/power 为 (动作数, 网格点数)，loss/gain 为 (网格点数,)。
+    """
+    grid_low = plan_ctx["grid_low"]
+    step = plan_ctx["grid_step"]
+    grid_count = plan_ctx["grid_count"]
+    temps = grid_low + np.arange(grid_count, dtype=float) * step
+    q_tensor = _pump_tensor("q")
+    p_tensor = _pump_tensor("p")
+    freqs = np.asarray(plan_ctx["frequencies"], dtype=float)[:, None]
+    temps_row = temps[None, :]
     q_all = []
     p_all = []
     ql_all = []
+    qg_all = []
+    solar_all = []
     for env in plan_ctx["stage_weather"]:
-        q_tab = []
-        p_tab = []
-        for f in plan_ctx["frequencies"]:
-            row_q = []
-            row_p = []
-            for i in range(grid_count):
-                ti = grid_low + i * step
-                row_q.append(pump.heat_q(env["t_env"], env["rh"], ti, f))
-                row_p.append(pump.heat_p(env["t_env"], env["rh"], ti, f))
-            q_tab.append(row_q)
-            p_tab.append(row_p)
-        loss_row = []
+        q_all.append(_pump_interp(q_tensor, env["t_env"], env["rh"],
+                                  temps_row, freqs))
+        p_all.append(_pump_interp(p_tensor, env["t_env"], env["rh"],
+                                  temps_row, freqs))
+        loss_row = np.empty(grid_count, dtype=float)
+        gain_row = np.empty(grid_count, dtype=float)
+        solar_w = 0.0
         for i in range(grid_count):
-            loss_row.append(pool.loss_q(
-                grid_low + i * step, env["t_env"], env["rh"], env["wind_ms"],
-                plan_ctx["area_m2"], plan_ctx["depth_m"], 1.0,
-                rain_mm_h=env["rain_mm_h"]))
-        q_all.append(q_tab)
-        p_all.append(p_tab)
+            terms = pool_terms(temps[i], env, plan_ctx["settings"],
+                               plan_ctx["area_m2"], plan_ctx["depth_m"])
+            loss_row[i] = terms["loss_pos"]
+            gain_row[i] = terms["gain_neg"]
+            solar_w = terms["solar"]
         ql_all.append(loss_row)
+        qg_all.append(gain_row)
+        solar_all.append(solar_w)
     plan_ctx["heat_table"] = q_all
     plan_ctx["power_table"] = p_all
     plan_ctx["loss_table"] = ql_all
+    plan_ctx["gain_table"] = qg_all
+    plan_ctx["solar_stage"] = solar_all
+
+
+def _build_price_table(plan_ctx: dict) -> None:
+    """按 (阶段, 子步中点) 预算电价: substep x stage 个点, 而不是 DP 里逐次取。
+
+    电价是 1 h 一点, 阶段内多个子步常常同价; 预算后 DP 内层不再调用
+    electricity_price(), 与逐点子步的取值结果完全相同。
+    """
+    n_stages = plan_ctx["n_stages"]
+    substep_hours = plan_ctx["substep_hours"]
+    stage_hours = plan_ctx["stage_hours"]
+    table = []
+    for stage in range(n_stages):
+        substeps = (plan_ctx["substeps_last"] if stage == n_stages - 1
+                    else plan_ctx["substeps_full"])
+        stage_ts = plan_ctx["ts_now"] + int(round(stage * stage_hours * 3600.0))
+        table.append([
+            electricity_price(plan_ctx["prices"], plan_ctx["anchor"],
+                              stage_ts + int(round((s + 0.5) * substep_hours * 3600.0)))
+            for s in range(substeps)])
+    plan_ctx["price_table"] = table
 
 
 def simulate_plan(plan_ctx: dict, start_temp_c: float, freq_at) -> list:
@@ -689,12 +1190,11 @@ def simulate_plan(plan_ctx: dict, start_temp_c: float, freq_at) -> list:
                                  water_temp_c, freq_hz)
             power_w = pump.heat_p(weather["t_env"], weather["rh"],
                                   water_temp_c, freq_hz)
-            loss_w = pool.loss_q(water_temp_c, weather["t_env"], weather["rh"],
-                                 weather["wind_ms"], plan_ctx["area_m2"],
-                                 plan_ctx["depth_m"], 1.0,
-                                 rain_mm_h=weather["rain_mm_h"])
-            water_temp_c += (heat_w - plan_ctx["k_loss"] * loss_w) \
-                * plan_ctx["substep_hours"] * 3600.0 / plan_ctx["cap"]
+            terms = pool_terms(water_temp_c, weather, plan_ctx["settings"],
+                               plan_ctx["area_m2"], plan_ctx["depth_m"])
+            net_w = heat_w - net_loss_w(terms, plan_ctx["k_loss"],
+                                        plan_ctx.get("q_bias_w", 0.0))
+            water_temp_c += net_w * plan_ctx["substep_hours"] * 3600.0 / plan_ctx["cap"]
             if water_temp_c > plan_ctx["grid_high"]:
                 water_temp_c = plan_ctx["grid_high"]
             energy_wh += power_w * plan_ctx["substep_hours"]
@@ -708,11 +1208,15 @@ def simulate_plan(plan_ctx: dict, start_temp_c: float, freq_at) -> list:
 
 def plan_frequencies(start_temp_c: float, ts_now: int, elapsed_hours: float,
                      settings: dict, prices: list, anchor: int,
-                     forecast: dict, k_loss: float) -> dict:
+                     forecast: dict, k_loss: float,
+                     k_loss_se: float = 0.0) -> dict:
     """反向 DP: 在规划预算内求最优频率序列(只执行首段)。
 
     返回的 fastest_hours / countdown_hours 在每一条能正常返回的路径上都会被
     赋真实值; send_outputs() 里还会再检查一次范围, 不存在用 -1 顶替 0 的分支。
+
+    可行性判定用保守上界 k_hi = k_loss + 2*se, 再留 feasibility_margin_c;
+    DP 本身仍用点估计 k_loss(否则规划会过度保守)。
     """
     target_temp_c = settings["target_temp_c"]
     time_budget_h = settings["time_budget_h"]
@@ -721,6 +1225,8 @@ def plan_frequencies(start_temp_c: float, ts_now: int, elapsed_hours: float,
     heat_capacity = settings["heat_capacity_j_per_k"]
     stage_hours = CONTROL_STEP_S / 3600.0
     substep_hours = PLAN_SUBSTEP_MIN / 60.0
+    margin_c = float(settings.get("feasibility_margin_c", 0.0))
+    k_hi = float(k_loss) + 2.0 * max(float(k_loss_se), 0.0)
 
     hours_left = time_budget_h - elapsed_hours
     if hours_left <= EPS_END:
@@ -728,9 +1234,9 @@ def plan_frequencies(start_temp_c: float, ts_now: int, elapsed_hours: float,
                   "剩余可规划时间 %.3fh <= 0(已用 %.3fh / 预算 %.2fh)"
                   % (hours_left, elapsed_hours, time_budget_h))
 
-    # 满频可行性(退出判据) + 最快到温时间(5004)
+    # 满频可行性(退出判据, 用 k_hi) + 最快到温时间(5004, 用点估计)
     full_power = simulate_full_power_heating(
-        start_temp_c, hours_left, settings, k_loss, forecast,
+        start_temp_c, hours_left, settings, k_hi, forecast,
         ts_now, freq_max_hz)
     result = {
         "ok": False, "reason": "", "first_frequency_hz": -1.0,
@@ -742,12 +1248,13 @@ def plan_frequencies(start_temp_c: float, ts_now: int, elapsed_hours: float,
             start_temp_c, settings, k_loss, forecast, ts_now,
             freq_max_hz),
         "countdown_hours": ETA_UNSET,
+        "k_hi": k_hi,
     }
     temperature_gap = target_temp_c - start_temp_c
     tolerance_c = max((1.0 - PLAN_TARGET_REACH_FRAC) * temperature_gap,
                       PLAN_TOLERANCE_C)
     result["required_end_temp"] = target_temp_c - tolerance_c
-    if full_power["end_temp"] < target_temp_c - tolerance_c:
+    if full_power["end_temp"] < target_temp_c - tolerance_c - margin_c:
         result["reason"] = "infeasible"
         result["countdown_hours"] = int(math.ceil(hours_left - EPS_END))
         return result
@@ -778,6 +1285,8 @@ def plan_frequencies(start_temp_c: float, ts_now: int, elapsed_hours: float,
         "target": target_temp_c, "cap": heat_capacity,
         "substep_hours": substep_hours, "stage_hours": stage_hours,
         "ts_now": ts_now, "k_loss": k_loss,
+        "q_bias_w": float(settings.get("q_bias_w", 0.0)),
+        "settings": settings,
         "prices": prices, "anchor": anchor,
         "area_m2": settings["area_m2"], "depth_m": settings["depth_m"],
         "frequencies": frequencies, "stage_weather": stage_weather,
@@ -787,52 +1296,52 @@ def plan_frequencies(start_temp_c: float, ts_now: int, elapsed_hours: float,
         "substeps_last": substeps_last,
     }
     _build_model_tables(plan_ctx)
+    _build_price_table(plan_ctx)
 
     # cost_to_go[stage][grid] = 从该状态走到终点还要多少电费
-    cost_to_go = [[0.0] * grid_count for _ in range(stage_count + 1)]
-    chosen_actions = [[0] * grid_count for _ in range(stage_count)]
-    for grid in range(grid_count):
-        cost_to_go[stage_count][grid] = _end_penalty(
-            grid_low + grid * grid_step, target_temp_c, grid_step)
+    grid_temps = grid_low + np.arange(grid_count, dtype=float) * grid_step
+    cost_to_go = [np.zeros(grid_count, dtype=float) for _ in range(stage_count + 1)]
+    chosen_actions = [np.zeros(grid_count, dtype=np.int64) for _ in range(stage_count)]
+    cost_to_go[stage_count] = _end_penalty_vec(grid_temps, target_temp_c, grid_step)
 
     action_count = len(frequencies)
     for stage in range(stage_count - 1, -1, -1):
         stage_start_ts = ts_now + int(round(stage * stage_hours * 3600.0))
         substeps = substeps_last if stage == stage_count - 1 else substeps_full
         next_cost = cost_to_go[stage + 1]
-        cur_cost = cost_to_go[stage]
-        action_row = chosen_actions[stage]
-        for grid in range(grid_count):
-            best_cost = INF
-            best_action = 0
-            start_temp = grid_low + grid * grid_step
-            for action in range(action_count):
-                end_temp, stage_cost = _simulate_stage(
-                    action, start_temp, stage_start_ts, substeps, plan_ctx,
-                    stage)
-                total = stage_cost + _interp_on_row(
-                    next_cost, end_temp, grid_low, grid_step, grid_count)
-                if total < best_cost - 1e-12:
-                    best_cost = total
-                    best_action = action
-            cur_cost[grid] = best_cost
-            action_row[grid] = best_action
+        # 所有动作一次算完：end_temps/stage_cost 形状 (动作数, 网格点数)
+        end_temps, stage_cost = _simulate_stage_all(
+            grid_temps, stage_start_ts, substeps, plan_ctx, stage)
+        next_i, next_frac = _grid_frac(end_temps, grid_low, grid_step, grid_count)
+        tail = (next_cost[next_i] * (1.0 - next_frac)
+                + next_cost[next_i + 1] * next_frac)
+        total = stage_cost + tail
+        # 逐动作比较以保持「同价取低频」的原始语义（total < best - 1e-12）
+        best_cost = np.full(grid_count, INF, dtype=float)
+        best_action = np.zeros(grid_count, dtype=np.int64)
+        for action in range(action_count):
+            better = total[action] < best_cost - 1e-12
+            best_cost = np.where(better, total[action], best_cost)
+            best_action = np.where(better, action, best_action)
+        cost_to_go[stage] = best_cost
+        chosen_actions[stage] = best_action
 
     # 首段用真实 start_temp_c 重新评估
+    substeps_first = substeps_last if stage_count == 1 else substeps_full
+    first_end, first_cost = _simulate_stage_all(
+        [start_temp_c], ts_now, substeps_first, plan_ctx, 0)
+    if stage_count == 1:
+        first_total = first_cost[:, 0] + _end_penalty_vec(
+            first_end[:, 0], target_temp_c, grid_step)
+    else:
+        fi, ff = _grid_frac(first_end[:, 0], grid_low, grid_step, grid_count)
+        nl = cost_to_go[1]
+        first_total = first_cost[:, 0] + nl[fi] * (1.0 - ff) + nl[fi + 1] * ff
     best_cost = INF
     best_action = 0
-    substeps_first = substeps_last if stage_count == 1 else substeps_full
     for action in range(action_count):
-        end_temp, stage_cost = _simulate_stage(
-            action, start_temp_c, ts_now, substeps_first, plan_ctx, 0)
-        if stage_count == 1:
-            total = stage_cost + _end_penalty(end_temp, target_temp_c,
-                                              grid_step)
-        else:
-            total = stage_cost + _interp_on_row(
-                cost_to_go[1], end_temp, grid_low, grid_step, grid_count)
-        if total < best_cost - 1e-12:
-            best_cost = total
+        if first_total[action] < best_cost - 1e-12:
+            best_cost = float(first_total[action])
             best_action = action
 
     # 罚金压过电费时(压线兜底), 直接用满频
@@ -878,6 +1387,19 @@ def new_controller_state() -> dict:
     return {
         "mode": MODE_IDLE,
         "k_loss": K_LOSS_INIT,
+        "k_loss_se": 0.0,
+        "q_bias_w": 0.0,
+        "k_loss_stale_h": 0.0,
+        "capacity_ratio": 1.0,
+        "infeasible_streak": 0,
+        "installation": pool.INSTALL_OUTDOOR,
+        "t_wall_c": None,           # M2 池壁温度（None = 用参数里的 t_wall0_c）
+        "t_wall_t_s": None,         # 上次更新 t_wall_c 的时刻
+        "installation_mode": "auto",
+        "installation_confidence": 0.0,
+        "installation_streak": 0,
+        "installation_switches": 0,
+        "installation_latched_until_h": 0.0,
         "last_frequency_hz": 0.0,
         "step_count": 0,
         "planned_cost_yuan": 0.0,
@@ -966,37 +1488,71 @@ def decide_frequency(frame: dict, settings: dict, prices: list, anchor: int,
                 target - water_temp_c, frame["t_env"], frame["freq_hz"],
                 frame["power_w"], state["last_frequency_hz"], state["k_loss"], hours_left))
 
-    # ---- k_loss 校正: 只用"上一个小时"(CALIBRATION_WINDOW_H)的采样 ----
+    # ---- k_loss 校正: 滚动窗口(默认 12h), 窗口最小二乘 ----
     if calib:
         previous_factor = state["k_loss"]
         window = last_window_samples(samples, ts, CALIBRATION_WINDOW_H)
         info = estimate_k_loss(window, settings, previous_factor)
-        state["k_loss"] = info["k"]
-        link.log("CALIB", "k_loss 校正: %d 个采样/%.2fh, 模型制热 %.2fkWh,"
-                          " 水体实存 %.2fkWh, 名义散热 %.2fkWh, k_raw=%.3f,"
-                          " 采用 %.3f(上次 %.3f)"
-                 % (info["n"], info["span_h"], info["e_in_wh"] / 1000.0,
+        if info["ok"]:
+            state["k_loss"] = info["k"]
+            state["k_loss_se"] = info["k_se"]
+            state["q_bias_w"] = info["q_bias"]
+            state["k_loss_stale_h"] = 0.0
+        else:
+            state["k_loss_stale_h"] = (state.get("k_loss_stale_h", 0.0)
+                                       + CONTROL_STEP_S / 3600.0)
+            if state["k_loss_stale_h"] >= CALIBRATION_STALE_H:
+                link.log("WARN", "k_loss 已 %.0fh 没有有效窗口, 沿用 %.3f(se=%.3f): %s"
+                         % (state["k_loss_stale_h"], state["k_loss"],
+                            state["k_loss_se"], info["reason"]))
+            if str(settings.get("calibration_policy", "strict")) == "strict":
+                link.fail(FAULT_MODEL, "k_loss 校正不可用: %s" % info["reason"])
+        settings["q_bias_w"] = state["q_bias_w"]
+        settings["k_loss_se"] = state["k_loss_se"]
+        link.log("CALIB", "k_loss 校正: %s, %d 区间/%.2fh, 模型制热 %.2fkWh,"
+                          " 水体实存 %.2fkWh, 名义散热 %.2fkWh, 太阳 %.2fkWh,"
+                          " k_raw=%.3f se=%.3f, 采用 %.3f(上次 %.3f), q_bias=%.0fW"
+                 % ("有效" if info["ok"] else "无效(" + info["reason"] + ")",
+                    info["n"], info["span_h"], info["e_heat_wh"] / 1000.0,
                     info["e_meas_wh"] / 1000.0, info["e_loss_wh"] / 1000.0,
-                    info["k_raw"], info["k"], previous_factor))
+                    info["e_solar_wh"] / 1000.0, info["k_raw"], info["k_se"],
+                    state["k_loss"], previous_factor, state["q_bias_w"]))
 
     # ---- DP ----
     link.log("DP", "求解: %.2fC -> %.0fC, 剩余 %.2fh, 电价 %.3f~%.3f 元/kWh,"
                    " 动作 %.0f~%.0fHz/%.0fHz"
              % (water_temp_c, target, hours_left, min(prices), max(prices),
                 settings["freq_min_hz"], settings["freq_max_hz"], ACTION_FREQ_STEP_HZ))
-    plan = plan_frequencies(water_temp_c, ts, elapsed_hours, settings, prices, anchor, forecast,
-                 state["k_loss"])
+    plan = plan_frequencies(water_temp_c, ts, elapsed_hours, settings, prices, anchor,
+                            forecast, state["k_loss"],
+                            k_loss_se=state.get("k_loss_se", 0.0))
     if not plan["ok"]:
         if plan["reason"] != "infeasible":
             link.fail(FAULT_INFEASIBLE, "DP 失败(%s): 剩余 %.2fh, 已用 %.2fh"
                       % (plan["reason"], hours_left, elapsed_hours))
-        link.log("DP", "不可行: 满频跑完剩余 %.2fh 只能到 %.2fC, 允许下限 %.2fC"
-                 % (hours_left, plan["full_power_end_temp"], plan["required_end_temp"]))
+        streak = state.get("infeasible_streak", 0) + 1
+        state["infeasible_streak"] = streak
+        need = int(settings.get("infeasible_confirm_steps", 1))
+        link.log("DP", "不可行(%d/%d): 满频(k_hi=%.3f)跑完剩余 %.2fh 只能到 %.2fC,"
+                       " 允许下限 %.2fC"
+                 % (streak, need, plan.get("k_hi", state["k_loss"]), hours_left,
+                    plan["full_power_end_temp"], plan["required_end_temp"]))
+        if streak < need:
+            # 单周期不足以判死: 维持上一条命令(或满频), 下一周期再确认
+            hold_hz = (state["last_frequency_hz"]
+                       if state["last_frequency_hz"] > 0.0
+                       else settings["freq_max_hz"])
+            state["mode"] = MODE_HEATING
+            return make_decision(MODE_HEATING, float(hold_hz), FAULT_NONE, False, "",
+                                 state["k_loss"], plan["full_power_end_temp"],
+                                 plan["fastest_hours"],
+                                 countdown_hours(state, plan["countdown_hours"]), 0.0)
         state["mode"] = MODE_EXIT_INFEASIBLE
         return make_decision(MODE_EXIT_INFEASIBLE, 0.0, FAULT_INFEASIBLE, False,
                     "EXIT_INFEASIBLE", state["k_loss"],
                     plan["full_power_end_temp"], plan["fastest_hours"],
                     countdown_hours(state, plan["countdown_hours"]), 0.0)
+    state["infeasible_streak"] = 0
 
     eta_plan = countdown_hours(state, plan["countdown_hours"])
     link.log("DP", "最优: 首段 %.0fHz, 计划电费 %.2f 元, 计划终点 %.2fC(%s),"
@@ -1075,6 +1631,8 @@ TRACE_COLS = [
     "t_s", "ts", "mode", "t_water", "t_env", "rh", "freq_run", "freq_cmd",
     "k_loss", "power_w", "price_yuan_kwh", "planned_cost_yuan",
     "full_power_end_temp", "countdown_hours",
+    "solar_w_m2", "q_loss_pos_w", "q_solar_w", "k_loss_se", "q_bias_w",
+    "installation",
 ]
 
 
@@ -1095,17 +1653,29 @@ def save_trace(rows: list) -> pathlib.Path:
 
 
 def make_trace_row(frame: dict, prices: list, anchor: int, state: dict,
-               start_ts: int, forecast: dict) -> list:
-    """一行 trace(14 列, 与 TRACE_COLS 对齐)。"""
-    rh = forecast_conditions(forecast, frame["ts"])["rh"] if forecast else ""   # 门禁直接收尾时没读预报
+               start_ts: int, forecast: dict, settings: dict = None) -> list:
+    """一行 trace, 与 TRACE_COLS 对齐。"""
+    env = forecast_conditions(forecast, frame["ts"]) if forecast else None
+    rh = env["rh"] if env else ""      # 门禁直接收尾时没读预报
     if prices:
         price = electricity_price(prices, anchor, frame["ts"])
     else:
         price = ""          # 门禁直接收尾时没读电价
+    solar = env.get("solar_w_m2", 0.0) if env else 0.0
+    q_loss_pos = 0.0
+    q_solar = 0.0
+    if env is not None and settings is not None:
+        terms = pool_terms(frame["t_water"], env, settings,
+                           settings["area_m2"], settings["depth_m"])
+        q_loss_pos = terms["loss_pos"]
+        q_solar = terms["solar"]
     return [frame["ts"] - start_ts, frame["ts"], state["mode"],
             frame["t_water"], frame["t_env"], rh, frame["freq_hz"],
             state["last_frequency_hz"], state["k_loss"], frame["power_w"], price,
-            state["planned_cost_yuan"], state["full_power_end_temp"], state["countdown_hours"]]
+            state["planned_cost_yuan"], state["full_power_end_temp"],
+            state["countdown_hours"], solar, q_loss_pos, q_solar,
+            state.get("k_loss_se", 0.0), state.get("q_bias_w", 0.0),
+            int(state.get("installation", pool.INSTALL_OUTDOOR))]
 
 
 def make_gate_decision(skip: str, frame: dict, state: dict) -> dict:
@@ -1158,7 +1728,7 @@ def control_loop(plan_ctx: dict) -> str:
     if plan_ctx["skip"]:
         out = make_gate_decision(plan_ctx["skip"], frame, state)
         send_outputs(out, settings)
-        rows.append(make_trace_row(frame, prices, anchor, state, start_ts, forecast))
+        rows.append(make_trace_row(frame, prices, anchor, state, start_ts, forecast, settings))
         link.log("CTRL", "退出: %s" % out["exit_reason"])
         return _finish_run(out["exit_reason"], rows, settings, state)
 
@@ -1167,7 +1737,7 @@ def control_loop(plan_ctx: dict) -> str:
         state["mode"] = MODE_EXIT_INFEASIBLE
         link.write_outputs(None, 0, FAULT_INFEASIBLE, 65535,
                            countdown_hours(state, 0))
-        rows.append(make_trace_row(frame, prices, anchor, state, start_ts, forecast))
+        rows.append(make_trace_row(frame, prices, anchor, state, start_ts, forecast, settings))
         link.log("CTRL", "退出: EXIT_INFEASIBLE")
         return _finish_run("EXIT_INFEASIBLE", rows, settings, state)
 
@@ -1199,12 +1769,16 @@ def control_loop(plan_ctx: dict) -> str:
             samples.append(make_sample(frame, forecast_conditions(forecast, ts)))
         # 规划预算在 prepare_before_loop() 里一次定死(= 1050 到温预算), 不逐周期变
         settings["time_budget_h"] = state["time_budget_h"]
+        settings["q_bias_w"] = state.get("q_bias_w", 0.0)
+        settings["k_loss_se"] = state.get("k_loss_se", 0.0)
+        settings["installation"] = state.get("installation",
+                                              settings.get("installation", 0))
 
         # ---- 决策 + 下发 ----
         out = decide_frequency(frame, settings, prices, anchor, forecast, samples, state,
                            start_ts, calib=not just_started)
         send_outputs(out, settings)
-        rows.append(make_trace_row(frame, prices, anchor, state, start_ts, forecast))
+        rows.append(make_trace_row(frame, prices, anchor, state, start_ts, forecast, settings))
 
         if out["mode"] != MODE_HEATING:
             exit_reason = out["exit_reason"]

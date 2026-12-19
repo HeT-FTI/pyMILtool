@@ -347,6 +347,13 @@ GUARD_RAIN_MIN_MM_H = 0.0
 GUARD_RAIN_MAX_MM_H = 100.0
 GUARD_SOLAR_MIN_W_M2 = 0.0
 GUARD_SOLAR_MAX_W_M2 = 2000.0
+# 环境温度/湿度的**物理**量程。制热表轴(20~40C / 0.5~0.9)是性能标定域,
+# 不是传感器量程: 室内机房 15C、干燥天气 RH 30% 都是合法工况, 由
+# pump.heat_q 内部钳位并告警, 读层不应直接报故障。
+GUARD_T_ENV_MIN_C = -20.0
+GUARD_T_ENV_MAX_C = 50.0
+GUARD_RH_MIN = 0.01
+GUARD_RH_MAX = 1.0
 
 
 # ================================================================ 日志/故障
@@ -502,11 +509,11 @@ def read_t_water():
 
 
 def read_t_env() -> float:
-    """1206 环境温度: 读取 + 解码 + 范围检查。"""
+    """1206 环境温度: 读取 + 解码 + **物理**量程检查(不是制热表轴)。"""
     _ts, values = read_regs(ADDR_T_ENV, 1, "1206 环境温度")
     t_env = s16(values[0]) * 0.01
-    return check_data(t_env, TABLE_T_ENV_LO, TABLE_T_ENV_HI,
-                      FAULT_SENSOR, "1206 环境温度 C(制热表环温轴)")
+    return check_data(t_env, GUARD_T_ENV_MIN_C, GUARD_T_ENV_MAX_C,
+                      FAULT_SENSOR, "1206 环境温度 C")
 
 
 def read_sys_status() -> int:
@@ -554,9 +561,9 @@ def read_forecasts(ts_s: int) -> dict:
     # (key, 名称, 地址, 缩放, 是否有符号, 下限, 上限)
     blocks = (
         ("t_env", "气温", ADDR_FC_TEMP, FC_TEMP_SCALE, True,
-         TABLE_T_ENV_LO, TABLE_T_ENV_HI),
+         GUARD_T_ENV_MIN_C, GUARD_T_ENV_MAX_C),
         ("rh", "湿度", ADDR_FC_RH, FC_RH_SCALE, False,
-         TABLE_RH_LO, TABLE_RH_HI),
+         GUARD_RH_MIN, GUARD_RH_MAX),
         ("wind_ms", "风速", ADDR_FC_WIND, FC_WIND_SCALE, False,
          GUARD_WIND_MIN_MS, GUARD_WIND_MAX_MS),
         ("rain_mm_h", "降水", ADDR_FC_RAIN, FC_RAIN_SCALE, False,

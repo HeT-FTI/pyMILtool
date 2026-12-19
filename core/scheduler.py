@@ -22,13 +22,23 @@ from .weather_provider import ConstantWeatherProvider, WeatherProvider
 class RunContext:
     """运行期信号求值上下文：向 Signal 提供时间、工况与端口值"""
 
-    def __init__(self, blocks: Dict[str, Block]):
+    def __init__(self, blocks: Dict[str, Block], weather_hold_s: float = 0.0):
         self.blocks = blocks
         self.time = 0.0
         self._weather: Dict[str, float] = {}
+        # 天气零阶保持：hold>0 时每 hold 秒才重新插值一次。Dymola CS FMU 在输入
+        # 变化后每个通信点重做事件迭代，代价与写入次数成正比（实测 5 s 步长下
+        # 10.4 → 369.5 µs/步），因此对小时级天气做 60 s 保持可提速 6 倍以上。
+        self.weather_hold_s = float(weather_hold_s)
+        self._weather_t: Optional[float] = None
 
     def refresh_weather(self, provider: Any, t: float) -> None:
+        hold = self.weather_hold_s
+        if hold > 0.0 and self._weather_t is not None:
+            if t - self._weather_t < hold - 1e-9:
+                return
         self._weather = provider.get_weather(t)
+        self._weather_t = t
 
     def weather_value(self, key: str) -> float:
         if key not in self._weather:
@@ -43,14 +53,16 @@ class RunContext:
         if block is None:
             raise KeyError(f"信号引用了不存在的 Block '{block_name}'（已定义: {sorted(self.blocks)}）")
 
-        outputs = block.get_outputs()
+        outputs = block.raw_outputs()
         if port in outputs:
             return float(outputs[port])
 
-        state = block.get_state()
+        state = block.raw_state()
         if port in state:
             return float(state[port])
 
+        outputs = block.get_outputs()      # 走到这里说明端口不存在，取完整快照报错
+        state = block.get_state()
         available = sorted(set(outputs) | set(state) | block.declared_ports)
         hint = ""
         if block.kind == "python" and not outputs:
@@ -68,6 +80,7 @@ class Scheduler:
         self.start_time = float(cfg.require("simulation.start_time"))
         self.stop_time = float(cfg.require("simulation.stop_time"))
         self.step_size = float(cfg.require("simulation.step_size"))
+        self.weather_hold_s = float(cfg.get("simulation.weather_hold_s", 0.0) or 0.0)
 
         if self.step_size <= 0:
             raise ValueError(f"simulation.step_size 必须为正数，当前为 {self.step_size}")
@@ -242,7 +255,7 @@ class Scheduler:
         :param progress_callback: 可选回调 callback(t, stop_time, row)
         :return: 结果 DataFrame（列顺序与 YAML columns 一致）
         """
-        ctx = RunContext(self.blocks)
+        ctx = RunContext(self.blocks, weather_hold_s=self.weather_hold_s)
         ctx.time = self.start_time
         ctx.refresh_weather(self.weather, self.start_time)
 

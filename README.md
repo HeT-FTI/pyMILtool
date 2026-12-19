@@ -56,25 +56,38 @@ pymil_blocks/
 ├── AIpump/                       # 热泵泳池 AI 算法原始实现
 │   ├── control.py                # 预热 / k_loss 标定 / 反向 DP / 下发编排
 │   ├── pump.py                   # 制热/耗电四维表
-│   ├── pool.py                   # 水池散热模型
+│   ├── pool.py                   # 水池散热模型（五路天气 + 室内/室外）
+│   ├── pool_installation.py      # 室内/室外安装方式自动辨识
 │   ├── link.py                   # 原 TCP 寄存器协议层（MIL 不使用）
 │   └── sim.py                    # 原仿真器进程接口（MIL 不使用）
 ├── algorithms/
 │   ├── base.py                   # BaseController（可选）
 │   ├── heatpump_pid.py           # 变频恒温 PID 算法模板
 │   ├── example_ratio.py          # 同事风格算法示例（字典签名 + 返回 dict）
+│   ├── pool_plant.py             # 泳池集总热容 plant（与 pool 同构，T7 闭环用）
 │   └── aipump_controller.py      # AIpump -> PythonBlock 适配器
 ├── visualization/visualizer.py   # 曲线与指标
-├── tests/smoke_test.py           # 框架自检（10 项，含 AIpump MIL 冒烟）
+├── tests/smoke_test.py           # 框架自检（19 项，含 AIpump MIL 冒烟）
 ├── data/
 │   ├── weather_sample.csv        # PID 基线工况
 │   ├── weather_aipump.csv        # AIpump MIL 工况（5 天，20~23℃）
+│   ├── weather_sunny.csv         # T7 户外晴天（含 wind/rain/solar）
+│   ├── weather_rain.csv          # T7 户外连雨
+│   ├── weather_indoor.csv        # T7 室内机房（无日照、静风）
+│   ├── weather_indoor_sunroom.csv# T7 室内阳光房（透射日照 30%）
 │   └── price_sample.csv          # 24 h 分时电价曲线
 └── results/                      # 输出目录
 ```
 
-物理模型 FMU 直接引用上级目录的 `../FMU_HP_Tank_RLF.fmu`（不复制二进制）。
-配置里的相对路径一律相对**工程根目录**解析，与启动目录无关。
+物理模型 FMU 直接引用工程根目录下的二进制（不复制）。两代：
+
+| FMU | 输入端口 | 用途 |
+| :--- | :--- | :--- |
+| `FMU_HP_Tank_RLF_weather.fmu` | `Tamb_db_C / RH_pct / freq_Hz / Twat_init_C / wind_ms / rain_mm_h / solar_W_m2` | **默认**（`config/simulation_config_aipump.yaml`），带天气端口 |
+| `FMU_HP_Tank_RLF.fmu` | `Tamb_db_C / RH_pct / freq_Hz / UA_in / Twat_init_C` | 旧版，无风/雨/辐照端口，仅用于复现 v1 报告 |
+
+`tests/run_aipump_sweep.py` 用用例字段 `plant_fmu: weather|legacy` 选择（默认 weather；
+`m1_ua*`、`s12_regression` 用 legacy）。配置里的相对路径一律相对**工程根目录**解析，与启动目录无关。
 
 ---
 
@@ -265,21 +278,248 @@ MIL 相关的开关（`blocks.algo.params`）：
 `domain_check` 的量程取自 AIpump 的制热表轴（环温 20~40 ℃、RH 0.5~0.9、
 水温 15~35 ℃）。这几项默认关闭，因此默认行为与接入时完全一致。
 
+#### 5.6.1 散热模型：五路天气与室内/室外
+
+`AIpump/pool.py` 的散热不再是"一个系数的 UA 模型"，而是按物理通道拆开：
+
+```
+net_loss_W = k_loss * loss_pos + gain_neg - solar
+loss_pos   = 对流 conv + 蒸发 evap + 长波 rad + 降雨 rain + 土壤 soil   (只取正值部分)
+gain_neg   = 同一组通道里使水体得热的负值部分（水温低于环境时）
+solar      = alpha * (1 - 遮挡) * GHI * area_m2
+```
+
+| 通道 | 依赖的天气项 | 说明 |
+| :--- | :--- | :--- |
+| 对流 `conv` | 气温、风速 | `h = 5.7 + 3.8·v`（室外），室内取 `LOSS_WIND_INDOOR_MS = 0.1` |
+| 蒸发 `evap` | 气温、湿度、风速 | `h_mass ∝ h_conv`，用 Stull 湿球温度算水面饱和比湿 |
+| 长波 `rad` | 气温、云量 | `εσ(T_w⁴ - T_surf⁴)`，`T_surf = T_air + t_wall_offset_k` |
+| 降雨 `rain` | 降水强度 | 雨滴从湿球温度升到水温的显热 |
+| 土壤 `soil` | （常数） | `T_soil_c = 20 ℃` 与池壁的导热 |
+| 日照 `solar` | 太阳辐照度 | 吸收率 `solar_absorptivity = 0.90` |
+
+室内/室外差异全部由 `pool_installation.py` **自动辨识**（协议不提供这一位）：
+用最近的观测窗口分别以"室内假设"和"室外假设"做能量平衡回归，比较 RMSE 与
+拟合可行性，得到 `installation ∈ {0=室外, 1=室内, None=未定}` 与置信度。
+室外假设用了 1206 环温；室内假设用 `1206 + room_offset_c`（默认 +5 K）作为
+室内空气温度，湿度取 `indoor_rh = 0.6`、风速取静风、降水为 0、日照乘
+`indoor_solar_fraction`（默认 0.3，阳光房）。辨识结果需连续
+`INSTALL_SWITCH_CONFIRM = 2` 次一致才切换，切换后锁存
+`installation_latch_h`（默认 72 h），期间不再翻转。
+
+判据是**两条都要过**，否则返回"未定"、保持先验：
+
+1. `RMSE_best / RMSE_other ≤ 0.80`；
+2. 胜者自己不需要超过 `20% × 平均制热功率` 的常数截距（那是热泵表偏差，属被控对象，
+   不是散热模型的自由度）；靠大截距把残差压下去不算"更解释数据"。
+
+水温 `< MIN_WATER_C = 20 ℃` 的区间不参与辨识（M2 未在该段标定）。
+回归式与两个候选的自由度完全相同，`(k, b)` 一律自由解 —— 不要再用"截距越界就只解 k"
+的办法做选择，那是悬崖，会让"谁先越界"取代模型比较（`s6` 回摆的根因，
+见 `AIpump_s6_ident_fix.md`）。
+
+| 参数 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `installation` | `"auto"` | `auto` / `outdoor` / `indoor`；给出确定值时跳过辨识 |
+| `room_offset_c` | `5.0` | 室内空气温度 = 1206 + 该偏移 (K) |
+| `indoor_rh` | `0.60` | 室内相对湿度（分数，0~1） |
+| `wind_shelter` | `1.0` | CSV 风速乘到水面风速的系数（背风/有围挡可给 0.3~0.6） |
+| `indoor_solar_fraction` | `0.0` | 室内透射日照占比（0 = 无窗机房，0.3 ≈ 阳光房） |
+| `t_wall_offset_k` | `0.0` | 长波辐射用的围护结构温度偏移 (K) |
+| `solar_absorptivity` | `0.90` | 水面短波吸收率 |
+| `cloud_frac` | `0.3` | 云量（晴空长波修正用） |
+| `t_soil_c` | `20.0` | 土壤/池壁温度 (℃) |
+| `covered` | `0` | 保温盖：`1` = 太阳遮挡 0.95、蒸发 0.05、UA 0.30、降雨 0 |
+| `installation_min_confidence` | `0.20` | 低于该置信度不切换 |
+| `installation_latch_h` | `72.0` | 切换后锁存时长 (h) |
+| `installation_protect_h` | `24.0` | 辨识保护期 (h)：期内不做不可行停机判定 |
+| `calibration_mode` | `"window_ls"` | `window_ls`（12 h 窗口最小二乘）/ `legacy`（1 h + 0.7/0.3 平滑，对齐历史结果） |
+| `calibration_window_h` | `12.0` | 标定窗口长度 (h) |
+| `calibration_policy` | `"keep_last"` | 标定失败时：`keep_last` 保留旧值 / `default` 回落初值 / `strict` 抛错 |
+| `calibration_min_dt_c` | `0.05` | 参与回归的最小 |ΔT| (℃) |
+| `q_bias_max_frac` | `0.20` | 功率偏置 `b` 的上限（相对平均制热功率），越界判为模型不适配 |
+| `feasibility_margin_c` | `0.3` | 可行性判据的保守余量 (K) |
+| `infeasible_confirm_steps` | `2` | 连续判"不可行"多少步才停机 |
+| `capacity_check` | `"warn"` | 等效容积自检：`off` / `warn` / `error` |
+
+#### 5.6.2 `k_loss` 窗口最小二乘标定
+
+原实现用"1 h 窗口 + 0.1 ℃ 温升门限 + 0.7/0.3 平滑"反解单点 `k`，在低频/大
+热容/小温差下几乎失效（见测试报告 F-4）。现在改为：
+
+```
+对最近 CALIBRATION_WINDOW_H = 12 h 内每个采样区间 i：
+  y_i = H_i + S_i - G_i - cap·ΔT_i          # 净"应散热"能量 (Wh)
+  L_i = loss_pos_i                          # 名义散热能量 (Wh)
+  y_i = k·L_i - b·(Δt_i/1000)               # b 为功率偏置 (W)
+最小二乘求 (k, b)，剔除 |ΔT| < 0.05 ℃ 与净得热区间
+```
+
+返回 `(k, ok, reason)`：区间数 < `CALIBRATION_MIN_INTERVALS`（6）、名义散热总量 <
+`CALIBRATION_MIN_LOSS_KWH`（1 kWh）、激励不足（`std/mean < 0.03`）、窗口整体是"净得热"
+（模型通道多为得热，`k` 没有物理意义）、`b` 超过平均制热功率的 `q_bias_max_frac`
+（默认 20%）、或相对标准误 `k_se/k > CALIBRATION_MAX_REL_SE`（0.30）时 `ok=false`，
+**保留旧值并上报原因**，不再把结构误差塞进 `k`。`k` 单步变化限制在
+`CALIBRATION_MAX_STEP_FRAC`（20%）以内。
+
+三个必要前提（都在实测中踩过，代码里已有对应防护）：
+
+| 防护 | 原因 |
+| :--- | :--- |
+| **不做单窗口"退化点估计"** | 1~2 个区间的点估计不是辨识：`n2` 在到温保持阶段曾被它把 `k` 从 1.0 推到 2.53（10 h），比不标定更危险 |
+| **截距 `b` 只在激励足够时才拟合** | 1 h 定步长下 `Δt` 列近似常数，与 `L` 高度共线；`std(L)/mean(L) < 0.30` 时 `(k,b)` 分不开，`se` 放大约 1000 倍 |
+| **净得热窗口拒绝标定** | 水温低于环境时 `loss_pos` 趋近 0，`k` 要覆盖"不随 ΔT 消失"的真实失热，会一路顶到上限 5.0 |
+`calibration_mode` 可选 `window_ls`（默认，新口径）/ `legacy`（1 h + 0.7/0.3 平滑，
+用于与历史结果逐位对齐）。
+
+可行性判据同时改用 `k_hi = k + 2·k_se + feasibility_margin_c` 的保守值，并新增
+`estimate_capacity()`：用预热段实测温升反推等效容积，与配置的
+`area_m2 × depth_m` 比值超出 `[0.5, 2.0]` 时告警（对应 F-8）。
+
+适配器同时把这些量暴露为 `state`，可直接写进 `columns` 画图：
+`k_loss_se`、`q_bias_w`、`k_loss_stale_h`、`installation`、`installation_confidence`、
+`inst_switches`、`capacity_ratio`、`solar_w_m2`、`q_loss_pos_w`、`q_gain_neg_w`、`q_solar_w`。
+
+#### 5.6.3 天气 CSV 数据契约
+
+`weather_csv` / `forecast_csv` 的列：
+
+| 列 | 必需 | 单位 | 缺省 |
+| :--- | :--- | :--- | :--- |
+| `time_s` | ✅ | s | — |
+| `Tamb_db_C` | ✅ | ℃ | — |
+| `RH_pct` 或 `RH` | ✅ | % | — |
+| `wind_ms` | ❌ | m/s | `1.0` |
+| `rain_mm_h` | ❌ | mm/h | `0.0` |
+| `solar_w_m2` | ❌ | W/m² | `0.0` |
+| `Tamb_pool_C` | ❌ | ℃ | 取 `Tamb_db_C` |
+
+缺列不会报错，但对应的散热通道会退化为"无风/无雨/无日照"。`weather_provider`
+会把 `wind_ms / rain_mm_h / solar_w_m2 / cloud_frac` 一并透传给算法；
+`link.py` 的物理量程校验（环温 −20~50 ℃、RH 0.01~1.0）与制热表的"外推钳位"
+已分离，因此域外天气数据不会再被静默钳进表格轴。
+
+#### 5.6.4 Python plant（T7 闭环）
+
+`algorithms/pool_plant.py` 提供与被控算法**同构**的集总热容 plant：
+`step(t, freq, Tamb_db, RH, wind_ms, rain_mm_h, solar_w_m2)`，内部用
+`pump.heat_q` 取制热量、`pool.loss_q_terms` 取散热分项，`k_plant` 为"真值"。
+它用于验证"天气 → 散热 → 辨识 → 决策"整条链路的自洽性：
+plant 侧物理与算法侧模型一致时，`k_loss` 应能回到 `k_plant`；两侧不一致
+（例如 plant 是室内、算法以为是室外）时，辨识器应能识别出来。
+
+```yaml
+plant:
+  type: python
+  module: algorithms.pool_plant
+  class: PoolPlant
+  sample_time: 5.0
+  params: {area_m2: 20.0, depth_m: 1.5, Twat_init_C: 24.0,
+           k_plant: 0.57, installation: 0, room_offset_c: 5.0}
+```
+
+#### 5.6.5 与 `FMU_HP_Tank_RLF_weather.fmu` 的一致性（2026-12-01 实测）
+
+weather FMU 与 `pool.py` **同结构、不同系数**。在 22 个稳态工况（`freq=0` 自由冷却；
+水温 22~30 ℃、环温 16~26 ℃、RH 40~95%、风 0~8 m/s、GHI 0~800、雨 0~20 mm/h）上回归：
+
+| 拟合方式 | 结果 | RMS 残差（平均失热 7.6 kW） |
+| :--- | :--- | ---: |
+| 模型原样 | — | 4173 W（54.7%） |
+| 只缩放单系数 `k_loss` | `k = 1.423` | 2998 W（39.3%） |
+| 只标定蒸发系数 | `× 4.90` | 776 W（10.2%） |
+| 5 通道各自一个系数 | `conv+soil -0.54 / evap 8.48 / rad 2.29 / rain 0.77 / solar 0.89` | 125 W（1.6%） |
+
+`conv` 与 `soil` 在 `Ta = 20 ℃` 附近完全共线（`soil = 238·(Tw-20)`、`conv = h·A·(Tw-Ta)`），
+所以那个 -0.54 不能单独解释；有意义的是"这组基函数能张开 FMU 的曲线，残差 1.6%"。
+
+**当前系数下不要用 weather FMU 的闭环数字评价算法**：`k_loss` 最好也只能把失配压到
+39%，而可行性判据会把这个误差外推到目标温度（实测 24 ℃ 标定 `k≈2.1`，外推到 28 ℃
+高估散热 42%，把可达工况判成不可行）。复算见 `AIpump_MIL_Test_Report_v2.md` §3/§5；
+把 `LOSS_EVAP_C1/C2` 乘 4.9 后 n1 到温、`k=0.98`、标定有效率 70.6%。
+
+FMU 侧的两个硬事实（用于对照）：热容 1.252e8 J/K（30 m³ 水，与旧 FMU 相同）；
+`Q_loss ≈ 2430 W + 745 W/K·(Tw-20)`（`Ta=20 ℃`），即存在约 2.4 kW 与 ΔT 无关的失热，
+而 `pool.py` 同区间是 `0.44 kW + 0.64 kW/K·ΔT`。
+
+#### 5.6.6 M2 散热模型（水体 + 池壁双状态，可上控制板）
+
+`pool.py`（0 维单状态）的硬伤是"池壁永远等于土壤温度"，于是 `Tw = Ta` 时仍有 2.7 kW
+凭空失热、48 h 自由冷却终点偏差 +0.8~+3.3 K，单 `k_loss` 最多只能把残差压到 39%。
+M2 把池壁拆成独立的慢状态（τ ≈ 40 h），蒸发改用 Lewis 关系绑定到对流系数，方程全部
+是标量加减乘除。
+
+| 文件 | 作用 |
+| :--- | :--- |
+| `AIpump/pool_model.py` | M2 参考实现（`loss_q_terms` 与 `pool.py` 同签名，多一个 `t_wall`） |
+| `firmware/pool_loss.h` / `.c` | C99 实现，无 libm / 无 malloc / 无全局状态；`-DPOOL_USE_FLOAT` 切 float32 |
+| `tools/fit_pool_params.py` | 从 weather FMU 反辨识 6 个组合量，输出 `tools/pool_params.json` |
+| `tests/test_pool_loss_parity.py` | Python ↔ C 逐点对比（double 与 float32 两档） |
+
+选择与开关：
+
+```yaml
+blocks:
+  algo:
+    params:
+      loss_model: m2        # m2（默认）/ legacy（0 维，用于逐位复现历史结果）
+      m2_params: {f_evap: 1.194}   # 可选：覆盖 pool_model.M2_DEFAULT_PARAMS 里的任意项
+```
+
+精度（对标 weather FMU，实测见 `AIpump_Speedup_and_HeatModel_Plan.md` §2.4.1）：
+
+| 指标 | 0 维 `pool.py` | M2 |
+| :--- | ---: | ---: |
+| 96 h 自由冷却轨迹 RMSE | 0.50~2.95 K | 0.12~0.68 K |
+| 48 h 留出轨迹终点误差 | −0.90 / +2.95 K | **+0.04 / +0.09 K** |
+| 32 点稳态网格 RMS | 3443 W（57.7%） | **625 W（10.5%）** |
+| 单因子（湿度/风/雨/辐照）灵敏度偏差 | — | −4%~+13% |
+
+板端：`pool_step(&param, &state, &in, flags, dt_s, q_hp_w)` 一个调用推进 60 s，
+每步约 45 次乘加 + 12 点查表；float32 与 double 的 240 步（4 h）轨迹差 0.0001 K
+（`python tests/test_pool_loss_parity.py` 可复现，需要本机有 MSVC 或 gcc）。
+
+两个标定中确认的**事实**（写在这里避免再次误判）：
+① weather FMU 的等效雨温 ≈ 气温而非湿球温度（4 个工况误差 < 5%），所以 M2 默认
+`t_rain = t_air`，`rain_c` 入口留给现场实测；
+② `T_soil`/`C_b`/`R_bo` 在当前数据上只支持"池壁=20 ℃ 附近的慢汇"这一组合，
+不要把这 3 个数当物理真值往现场套。
+
 ### 5.7 批量用例执行
 
 `tests/run_aipump_sweep.py` 按测试计划派生用例，逐个跑 Block 引擎并汇总指标
 （不改仓库里的两份 YAML）：
 
 ```bash
-python tests/run_aipump_sweep.py                 # 全部用例，6 进程并行
-python tests/run_aipump_sweep.py --only n1,w3    # 指定用例
-python tests/run_aipump_sweep.py --probes-only    # 只跑 P0 参数辨识/一致性探针
-python tests/run_aipump_sweep.py --keep-csv n1    # 额外保留逐点 CSV
+python tests/run_aipump_sweep.py --set S           # 6 例冒烟，<1 min
+python tests/run_aipump_sweep.py --set M           # 22 例代表，约 2.5 min
+python tests/run_aipump_sweep.py --set L           # 50 例回归，约 5.6 min
+python tests/run_aipump_sweep.py --set X           # 全部 72 例，约 7 min
+python tests/run_aipump_sweep.py --set L --incremental   # 只跑配置/源码变过的用例
+python tests/run_aipump_sweep.py --only n1,w3 --merge    # 单点，合并进汇总
+python tests/run_aipump_sweep.py --probes-only     # 只跑 P0 参数辨识/一致性探针
+python tests/run_aipump_sweep.py --keep-csv n1     # 额外保留逐点 CSV
+python tests/run_aipump_sweep.py --only s12_regression --exact --no-merge  # 逐位复现
 ```
 
-产物在 `results/sweep/`：`summary.csv`（汇总指标，唯一入 git）、`probes.json`、
+- 8 进程并行；天气默认 60 s 零阶保持（`--exact` 关掉，用于与历史数字逐位对齐）。
+- **输出目录**用环境变量 `AIPUMP_SWEEP_OUT` 指定（默认 `results/sweep`），
+  适合"每次验证一个独立结论"时把结果与报告放到自己的文件夹：
+  `$env:AIPUMP_SWEEP_OUT = "results/m2_weather_20261201"`（PowerShell）。
+- `--only/--set` 默认**合并**进已有 `summary.csv`（`--no-merge` 强制覆盖）；
+  内容完全相同的用例只跑一次，其余行沿用结果并标 `alias_of`。
+- `--incremental` 用"用例配置哈希 + 源码指纹"判断能否复用 `metrics.json`，
+  L 集全命中时 5.6 min → 8 s。
+
+产物在 `results/sweep/`：`summary.csv`（汇总指标）、`probes.json`、
 以及每用例的 `config.yaml` / `metrics.json` / `run.log` / `simulation_plot.png`
 / `results_hourly.csv`（1 h 抽稀，约 30 KB，便于重绘）。
+
+**`results/` 下的东西不进 git**（`.gitignore` 里 `results/**` + 两条白名单）：
+只有 `summary.csv` 和 `*.md` 报告会被提交，每用例目录、图、`_data` 变体、
+`probes.json`、逐点 CSV 全部忽略 —— 它们随时可用 `tests/run_aipump_sweep.py`
+复现。实测一个 72 例的 sweep 目录 ≈ 179 MB / 340 个文件，全进 git 会让仓库每次验证
+都胖一圈。`--plot` 生成的图同理，报告里引用的是本地路径。
 
 - 加 `--plot` 会在每个用例目录输出 `simulation_plot.png`（标准 5 屏：水温跟踪、
   频率、制热量、功率与 COP、温差误差；AIpump 用例再追加「k_loss + AI 状态」
@@ -349,7 +589,13 @@ python tests/run_aipump_sweep.py --keep-csv n1    # 额外保留逐点 CSV
 
 `tests/smoke_test.py` 另覆盖：可重复性（同配置两次运行完全相同）、采样周期自动对齐、
 未知端口/错误 FMU 变量报错、字典风格算法接入、常数工况源、单位换算 `scale/offset`、
-`state` 别名写错时报错、AIpump 适配器 + FMU 短时程 MIL（共 10 项）。
+`state` 别名写错时报错、AIpump 适配器 + FMU 短时程 MIL、散热分通道符号与量级、
+`k_loss` 窗口最小二乘能复原真值、室内/室外辨识（含带日照的室外不被误判）、
+单窗口退化估计限速、`PoolPlant` 能量平衡、DP 批量路径与标量路径逐位一致（共 20 项）。
+
+`tests/test_pool_loss_parity.py` 单独验证 M2 的 Python ↔ C 一致性（需要本机有 cl/gcc，
+找不到编译器时自动跳过）：double 版逐点相对偏差 < 1e-12、240 步轨迹 < 1e-9 K；
+float32 版单点 1.26e-6、240 步 0.0001 K。
 
 ### 8.1 FMU 版本更新后的复验（2026-11-10）
 

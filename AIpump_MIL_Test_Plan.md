@@ -265,6 +265,26 @@ DP 约为 **18 ms/阶段**（48/120/240 阶段实测 0.9/2.1/4.4 s），720 阶�
 
 > T6 的用例全部 120 h。W-1/W-8 与 E-2/E-4 有重叠，但 T6 用"完整 120 h 闭环"给出效果量，E-* 只做边界记录，两者在报告中合并呈现。
 
+### T7 散热整改专项（2026-11-30 追加）
+
+T1~T6 的被控对象 `FMU_HP_Tank_RLF.fmu` 没有辐照/风速/降雨/室温端口，因此无法验证"天气进入散热"和"室内/室外辨识"。
+T7 改用与被控算法同构的 `algorithms/pool_plant.py`（集总热容，5 s 步长，`k_plant` 为真值），
+plant 侧可以给出任意天气与安装方式：
+
+| ID | plant 安装 | 天气画像（CSV） | 算法配置 | 目的 |
+| :--- | :--- | :--- | :--- | :--- |
+| `s1_outdoor_sunny` | 室外，`k_plant=0.57` | `weather_sunny.csv`（GHI 峰值 ~750 W/m²、风 1~4 m/s） | `installation=auto` | 日照进入模型后能否按时到温、`k` 能否回到真值 |
+| `s2_outdoor_night` | 室外 | `weather_sunny.csv` 去掉辐照 | `auto` | 与 `s1` 对照，量化日照的影响 |
+| `s3_outdoor_rain` | 室外 | `weather_rain.csv`（20 mm/h 阵雨） | `auto` | 降雨显热项的量级与闭环影响 |
+| `s5_indoor_constant` | 室内（`room_offset=5 K`） | `weather_indoor.csv` | `auto` | 室内场景能否正常到温、不被误判不可行 |
+| `s6_indoor_misconfig` | 室内 | `weather_indoor.csv` | `installation=outdoor`（**故意写错**） | 自动辨识能否纠正配置 |
+| `s7_outdoor_misconfig` | 室外 | `weather_sunny.csv` | `installation=indoor`（**故意写错**） | 反向纠错，且验证 24 h 保护期内不停机 |
+| `s8_indoor_sunroom` | 室内 + 透射日照 30% | `weather_indoor_sunroom.csv` | `auto` | 有窗场景：日照衰减后仍应判 indoor |
+| `s12_regression` | 室外（本 FMU） | `weather_aipump.csv` | `calibration_mode=legacy`、`feasibility_margin_c=0` | 逐位回归基准：结果必须与整改前 `n1` 完全相同 |
+
+判据：`installation_final` 与 plant 真值一致；`inst_switches ≤ 2`；`k_loss_final` 落在 `k_plant` 的 ±40%、
+或标定明确报告低置信；`t_reach_h` 有限且 `band_ratio ≥ 0.9`（无日照用例）。`s1` 的日照超调单独记录（对应 F-2）。
+
 ---
 
 ## 6. 执行方式与工作量

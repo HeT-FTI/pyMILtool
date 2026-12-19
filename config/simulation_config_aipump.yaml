@@ -5,12 +5,21 @@
 #     python main.py --config config/simulation_config_aipump.yaml
 #
 # 算法每 1 h 决策一次：输入当前环境温度/湿度/水温，结合气象预报与电价，
-# 输出压缩机频率；物理模型仍是同一个 FMU_HP_Tank_RLF.fmu。
+# 输出压缩机频率；物理模型为带天气端口的 FMU_HP_Tank_RLF_weather.fmu
+# （Tamb_db_C / RH_pct / wind_ms / rain_mm_h / solar_W_m2）。
+#
+# 旧版 FMU_HP_Tank_RLF.fmu（只有 UA_in，无风速/降雨/辐照端口）仍保留在
+# 仓库中，用于复现 v1 报告的数字；切换方式见 README §5.6。
 
 simulation:
   start_time: 0.0
   stop_time: 5.0*24.0*3600.0   # 与 AIpump 的 120 h 规划预算一致（5 天）
   step_size: 5.0
+  # 天气零阶保持：每 60 s 才重新插值一次天气。Dymola CS FMU 的 doStep 代价与
+  # 输入写入次数成正比（实测每步 10.4 µs → 369.5 µs），60 s 保持可提速 6 倍，
+  # 对小时级气象数据的温度误差 <0.005 K（详见 AIpump_Speedup_and_HeatModel_Plan.md §1.2）。
+  # 设为 0.0 可恢复逐拍插值（用于逐位回归复现）。
+  weather_hold_s: 60.0
   progress_columns: [Twat_C, freq_Hz, k_loss, Q_HP_kW, COP]
 
 # ---------------------------------------------------------------------------
@@ -28,7 +37,7 @@ weather:
 blocks:
   plant:
     type: fmu
-    path: "./FMU_HP_Tank_RLF.fmu"
+    path: "./FMU_HP_Tank_RLF_weather.fmu"
     instance_name: FMU_HP_Tank_Inst
     sample_time: 5.0
     init:
@@ -37,7 +46,9 @@ blocks:
       Tamb_db_C: weather.Tamb_db_C
       RH_pct: weather.RH
       freq_Hz: algo.freq_Hz
-      UA_in: const:400.0
+      wind_ms: weather.wind_ms
+      rain_mm_h: weather.rain_mm_h
+      solar_W_m2: weather.solar_w_m2
     outputs: [Twat_C, Q_HP_W, Power_HP_W]
 
   # AIpump 决策核心：预热 -> k_loss 标定 -> 反向 DP -> 频率平滑
@@ -78,6 +89,27 @@ blocks:
       domain_check: "off"      # off 静默钳位 / warn 每类告警一次 / error 直接抛错
       ai_enabled: 1            # 1 = AI 使能；0 = 不输出
       eco_level: 1
+      # ---- 散热模型: 五路天气 + 室内/室外 ----
+      installation: "auto"     # auto 自动辨识 / outdoor / indoor（MIL 真值）
+      room_offset_c: 5.0       # 室内池边空气 = 1206 + 5K（1206 在室外机）
+      indoor_rh: 0.60          # 无室内湿度传感器
+      wind_shelter: 1.0        # 室外 10m 风速 -> 水面风速的遮挡系数
+      indoor_solar_fraction: 0.0   # 阳光房透光比例；0 = 室内无日照
+      t_wall_offset_k: 0.0     # 室内壁面温度相对室温的偏移
+      solar_absorptivity: 0.90 # 水面短波吸收率
+      cloud_frac: 0.3          # 协议无云量，保持报告口径
+      t_soil_c: 20.0           # 室外土壤温度（Q7=A 固定）
+      covered: 0               # 1052 保温盖：0 无盖 / 1 有盖
+      # ---- k_loss 估计与决策保护 ----
+      calibration_mode: "window_ls"   # window_ls / legacy（回归对照）
+      calibration_policy: "keep_last" # strict / keep_last / default
+      calibration_window_h: 12.0
+      feasibility_margin_c: 0.3
+      infeasible_confirm_steps: 2
+      capacity_check: "warn"   # off / warn / error
+      installation_min_confidence: 0.20
+      installation_latch_h: 72.0
+      installation_protect_h: 24.0   # 辨识保护期(h)：期内不做不可行停机判定
       verbose: true
     inputs:
       Tamb_db: weather.Tamb_db_C
@@ -88,15 +120,26 @@ blocks:
     state:
       target_temp: target_temp
       k_loss: k_loss
+      k_loss_se: k_loss_se
+      q_bias_w: q_bias_w
       mode: mode
       countdown_hours: countdown_hours
       planned_cost_yuan: planned_cost_yuan
       fastest_hours: fastest_hours
       k_loss_valid_steps: k_loss_valid_steps
       k_loss_skip_steps: k_loss_skip_steps
+      k_loss_stale_h: k_loss_stale_h
       dp_calls: dp_calls
       dp_fail_steps: dp_fail_steps
       domain_warnings: domain_warnings
+      installation: installation
+      installation_confidence: installation_confidence
+      inst_switches: inst_switches
+      capacity_ratio: capacity_ratio
+      solar_w_m2: solar_w_m2
+      q_loss_pos_w: q_loss_pos_w
+      q_gain_neg_w: q_gain_neg_w
+      q_solar_w: q_solar_w
     initial_outputs:
       freq_Hz: "state:current_freq"
 
@@ -118,6 +161,17 @@ columns:
   fastest_h: algo.fastest_hours
   k_loss_valid_steps: algo.k_loss_valid_steps
   k_loss_skip_steps: algo.k_loss_skip_steps
+  k_loss_se: algo.k_loss_se
+  k_loss_stale_h: algo.k_loss_stale_h
+  q_bias_w: algo.q_bias_w
+  installation: algo.installation
+  installation_confidence: algo.installation_confidence
+  inst_switches: algo.inst_switches
+  capacity_ratio: algo.capacity_ratio
+  solar_w_m2: algo.solar_w_m2
+  q_loss_pos_w: algo.q_loss_pos_w
+  q_gain_neg_w: algo.q_gain_neg_w
+  q_solar_w: algo.q_solar_w
   dp_calls: algo.dp_calls
   dp_fail_steps: algo.dp_fail_steps
   domain_warnings: algo.domain_warnings

@@ -56,6 +56,7 @@ class PythonBlock(Block):
         self._caller: Optional[Callable[[float, Dict[str, float]], Any]] = None
         self._inputs: Dict[str, float] = {}
         self._outputs: Dict[str, float] = {}
+        self._state: Optional[Dict[str, float]] = None
 
     # ------------------------------------------------------------------
     def initialize(self, start_time: float, stop_time: float) -> None:
@@ -108,6 +109,7 @@ class PythonBlock(Block):
 
     def do_step(self, t: float, dt: float) -> None:
         self._outputs = self._normalize(self._caller(t, self._inputs))
+        self._state = None          # 状态被 step() 改写，缓存失效
 
     def _normalize(self, result: Any) -> Dict[str, float]:
         if isinstance(result, dict):
@@ -132,8 +134,19 @@ class PythonBlock(Block):
     def get_outputs(self) -> Dict[str, float]:
         return dict(self._outputs)
 
+    def raw_outputs(self) -> Dict[str, float]:
+        return self._outputs
+
     def get_state(self) -> Dict[str, float]:
-        return {alias: float(getattr(self.obj, attr)) for alias, attr in self.state_map.items()}
+        return dict(self.raw_state())
+
+    def raw_state(self) -> Dict[str, float]:
+        # 一个控制步内 state 只被 step() 改一次；结果列对该端口读 20+ 次，
+        # 每步只重建一次字典（1.9M 次 getattr -> 86k 次）。
+        if self._state is None:
+            self._state = {alias: float(getattr(self.obj, attr))
+                           for alias, attr in self.state_map.items()}
+        return self._state
 
 
 # ----------------------------------------------------------------------
