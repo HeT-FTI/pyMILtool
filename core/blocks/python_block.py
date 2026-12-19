@@ -18,7 +18,7 @@ import inspect
 import os
 import sys
 import types
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..signals import parse_signal
 from .base import Block
@@ -163,14 +163,63 @@ def _bundled_algorithms_dir() -> Optional[str]:
     return None
 
 
+def _package_layout(directory: str, stem: str) -> Tuple[str, List[str]]:
+    """返回 (合成包根目录, 模块名片段列表)。
+
+    入口文件位于带 ``__init__.py`` 的包内时以最顶层包目录为根，使
+    ``from .helper import ...`` / ``from ..utils import ...`` 等相对
+    导入与实际包结构一致；普通散装脚本则以文件所在目录为根。
+    """
+    root = directory
+    try:
+        while os.path.isfile(os.path.join(root, "__init__.py")):
+            parent = os.path.dirname(root)
+            if parent == root or not os.path.isfile(os.path.join(parent, "__init__.py")):
+                break
+            root = parent
+        rel = os.path.relpath(directory, root)
+    except OSError:
+        return directory, [stem if stem.isidentifier() else "module"]
+    parts = [] if rel in (".", "") else rel.replace("\\", "/").split("/")
+    parts.append(stem)
+    if not all(part.isidentifier() for part in parts):
+        return directory, [stem if stem.isidentifier() else "module"]
+    return root, parts
+
+
+def _create_synthetic_package(pkg_name: str, root: str, extra_paths: List[str]) -> types.ModuleType:
+    """创建合成包；根目录存在 __init__.py 时按标准包语义执行它。"""
+    init_file = os.path.join(root, "__init__.py")
+    if os.path.isfile(init_file):
+        spec = importlib.util.spec_from_file_location(
+            pkg_name, init_file, submodule_search_locations=[root])
+        if spec is not None and spec.loader is not None:
+            pkg = importlib.util.module_from_spec(spec)
+            sys.modules[pkg_name] = pkg
+            try:
+                spec.loader.exec_module(pkg)
+            except Exception:
+                sys.modules.pop(pkg_name, None)
+                raise
+            for extra in extra_paths:
+                if extra not in pkg.__path__:
+                    pkg.__path__.append(extra)
+            return pkg
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [root] + [p for p in extra_paths if p != root]
+    pkg.__package__ = pkg_name
+    return pkg
+
+
 def load_module_from_path(file_path: str, cache: bool = True) -> types.ModuleType:
     """
     以独立命名空间加载工程外的 .py 文件。
 
-    文件所在目录会作为临时包的 __path__，因此单文件算法里的相对导入
-    (`from .base import ...`) 与同目录绝对导入都能在启动时正常解析；
-    若文件是被 GUI 单独上传到 imports/<id>/ 的副本、同目录缺少被依赖的
-    兄弟模块（如 heatpump_pid.py -> .base），则回退到内置 algorithms 目录查找。
+    文件所在目录会作为临时包的 __path__，支持同目录的绝对导入与相对导入
+    (`from .base import ...`)；多文件算法整包上传时保留子包结构，支持
+    `from .sub.helper import ...` / `from ..utils import ...`。若文件是被
+    GUI 单独上传到 imports/<id>/ 的副本、同目录缺少被依赖的兄弟模块
+    （如 heatpump_pid.py -> .base），则回退到内置 algorithms 目录查找。
     """
     path = os.path.abspath(file_path)
     if not os.path.isfile(path):
@@ -182,16 +231,20 @@ def load_module_from_path(file_path: str, cache: bool = True) -> types.ModuleTyp
     stem = os.path.splitext(os.path.basename(path))[0]
     digest = hashlib.sha1(path.lower().encode("utf-8")).hexdigest()[:12]
     pkg_name = f"_pymil_user_pkg_{digest}"
-    mod_name = f"{pkg_name}.{stem if stem.isidentifier() else 'module'}"
+    root, module_parts = _package_layout(directory, stem)
+    mod_name = f"{pkg_name}.{'.'.join(module_parts)}"
 
     bundled_dir = _bundled_algorithms_dir()
+    extra_paths: List[str] = []
+    if len(module_parts) == 1 and bundled_dir and os.path.realpath(bundled_dir) != os.path.realpath(root):
+        extra_paths.append(bundled_dir)
+
     if pkg_name not in sys.modules:
-        pkg = types.ModuleType(pkg_name)
-        search_paths = [directory]
-        if bundled_dir and os.path.realpath(bundled_dir) != os.path.realpath(directory):
-            search_paths.append(bundled_dir)
-        pkg.__path__ = search_paths
-        pkg.__package__ = pkg_name
+        try:
+            pkg = _create_synthetic_package(pkg_name, root, extra_paths)
+        except Exception:
+            sys.modules.pop(pkg_name, None)
+            raise
         sys.modules[pkg_name] = pkg
 
     if directory not in sys.path:
@@ -200,17 +253,14 @@ def load_module_from_path(file_path: str, cache: bool = True) -> types.ModuleTyp
         sys.path.append(bundled_dir)
 
     try:
-        spec = importlib.util.spec_from_file_location(mod_name, path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"无法为 {path} 创建模块加载器")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[mod_name] = module
-        spec.loader.exec_module(module)
+        module = importlib.import_module(mod_name)
     except ModuleNotFoundError as exc:
-        sys.modules.pop(mod_name, None)
+        for name in list(sys.modules):
+            if name == mod_name or name.startswith(mod_name + "."):
+                sys.modules.pop(name, None)
         missing = (exc.name or "").startswith(pkg_name + ".")
         if missing:
-            dep = (exc.name or "").split(".", 1)[1] if "." in (exc.name or "") else exc.name
+            dep = (exc.name or "").split(pkg_name + ".", 1)[-1]
             raise ImportError(
                 f"缺少依赖模块 '{dep}': 文件 {os.path.basename(path)} 使用了相对导入 "
                 f"from .{dep} import ...，但所在目录 {directory} 与内置 algorithms 目录中都没有 {dep}.py；"

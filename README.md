@@ -111,11 +111,17 @@ python tests/smoke_test.py    # 框架自检
 模型与数据都不离开本机。图形界面完成四件事：
 
 1. **导入模块**：被控对象支持 `.fmu`（FMI 2.0 Co-Simulation）或带 `step()` 的
-   `.py` 模型；控制器支持带 `step()` 的 `.py` 算法类。文件拖入或点击导入均可。
-   内置算法（如 `heatpump_pid.py`、`aipump_controller.py`）单独选中上传后也能
-   直接检测运行：上传副本放在 `imports/<id>/` 下，缺失的同目录相对依赖
-   （如 `from .base import ...`）会回退到内置 `algorithms/` 目录解析，
-   `AIpump/` 与 `data/` 按资源根目录定位，不依赖上传副本所在位置。
+   `.py` 模型；控制器支持带 `step()` 的 `.py` 算法类。单个文件、**多个 `.py`**
+   或**整个文件夹**（含子包）均可拖入或选择导入，文件写入同一个 `imports/<id>/`
+   目录并保留相对目录结构：
+   - 同目录相对导入 `from .helper import ...`、包内相对导入
+     `from ..utils import ...` / `from .sub.ctrl import ...` 与标准包语义一致；
+   - 多文件上传后界面列出全部文件，并自动推荐入口文件（带 `step()` 的算法类所在
+     文件），可在「入口文件」下拉框中手动切换；
+   - 内置算法（如 `heatpump_pid.py`、`aipump_controller.py`）单独选中上传后也能
+     直接检测运行：缺失的同目录相对依赖（如 `from .base import ...`）会回退到
+     内置 `algorithms/` 目录解析，`AIpump/` 与 `data/` 按资源根目录定位，不依赖
+     上传副本所在位置。
 2. **自动识别接口**：读 FMU 的 `modelDescription`，反射 Python 类的构造参数、
    `step()` 入参/返回值（结合 AST 静态分析），自动拆出输入、输出、初始化参数与状态。
 3. **自动接线**：按变量名与领域同义词（温度/湿度/频率/目标等）自动把

@@ -195,15 +195,19 @@ function bindEvents() {
   // 被控对象导入
   $("plantFmuBtn").addEventListener("click", () => { guardIdle(); $("plantFmuInput").click(); });
   $("plantPyBtn").addEventListener("click", () => { guardIdle(); $("plantPyInput").click(); });
+  $("plantPyDirBtn").addEventListener("click", () => { guardIdle(); $("plantPyDirInput").click(); });
   $("plantFmuInput").addEventListener("change", (e) => {
     const file = e.target.files && e.target.files[0];
     e.target.value = "";
     if (file) importPlant(file, "fmu");
   });
   $("plantPyInput").addEventListener("change", (e) => {
-    const file = e.target.files && e.target.files[0];
-    e.target.value = "";
-    if (file) importPlant(file, "python");
+    const entries = inputEntries(e.target);
+    if (entries.length) importPlantPython(entries);
+  });
+  $("plantPyDirInput").addEventListener("change", (e) => {
+    const entries = inputEntries(e.target);
+    if (entries.length) importPlantPython(entries);
   });
   $("plantReplaceFmuBtn").addEventListener("click", () => {
     if (guardIdle()) $("plantFmuInput").click();
@@ -217,20 +221,29 @@ function bindEvents() {
     state.preset = null;
     inspectResources();
   });
-  setupDrop($("plantDrop"), (file) => {
+  $("plantEntrySelect").addEventListener("change", (e) => switchEntryFile("plant", e.target.value));
+  setupDrop($("plantDrop"), (entries) => {
     if (!guardIdle()) return;
-    const ext = file.name.toLowerCase().slice(file.name.lastIndexOf("."));
-    if (ext === ".fmu") importPlant(file, "fmu");
-    else if (ext === ".py") importPlant(file, "python");
+    const fmu = entries.find((entry) => entry.file.name.toLowerCase().endsWith(".fmu"));
+    if (fmu) {
+      importPlant(fmu.file, "fmu");
+      return;
+    }
+    const pyEntries = entries.filter((entry) => entry.file.name.toLowerCase().endsWith(".py"));
+    if (pyEntries.length) importPlantPython(pyEntries);
     else showAlert("被控对象仅支持 .fmu 模型或 .py 模型脚本", "error");
   });
 
   // 控制器导入
   $("controllerPickBtn").addEventListener("click", () => { guardIdle(); $("controllerInput").click(); });
+  $("controllerPickDirBtn").addEventListener("click", () => { guardIdle(); $("controllerDirInput").click(); });
   $("controllerInput").addEventListener("change", (e) => {
-    const file = e.target.files && e.target.files[0];
-    e.target.value = "";
-    if (file) importController(file);
+    const entries = inputEntries(e.target);
+    if (entries.length) importController(entries);
+  });
+  $("controllerDirInput").addEventListener("change", (e) => {
+    const entries = inputEntries(e.target);
+    if (entries.length) importController(entries);
   });
   $("controllerReplaceBtn").addEventListener("click", () => {
     if (guardIdle()) $("controllerInput").click();
@@ -241,9 +254,12 @@ function bindEvents() {
     state.preset = null;
     inspectResources();
   });
-  setupDrop($("controllerDrop"), (file) => {
+  $("controllerEntrySelect").addEventListener("change", (e) => switchEntryFile("controller", e.target.value));
+  setupDrop($("controllerDrop"), (entries) => {
     if (!guardIdle()) return;
-    importController(file);
+    const pyEntries = entries.filter((entry) => entry.file.name.toLowerCase().endsWith(".py"));
+    if (pyEntries.length) importController(pyEntries);
+    else showAlert("控制器需要选择 .py 文件（可多选或拖入整个文件夹）", "error");
   });
 
   $("resetMappingBtn").addEventListener("click", resetMapping);
@@ -268,7 +284,59 @@ function guardIdle() {
   return true;
 }
 
-function setupDrop(el, onFile) {
+function inputEntries(input) {
+  const entries = Array.from(input.files || []).map((file) => ({
+    file,
+    relativePath: file.webkitRelativePath || "",
+  }));
+  input.value = "";
+  return entries;
+}
+
+async function collectDroppedEntries(dataTransfer) {
+  const rawEntries = [];
+  const items = dataTransfer && dataTransfer.items ? Array.from(dataTransfer.items) : [];
+  for (const item of items) {
+    if (item.kind !== "file") continue;
+    if (typeof item.webkitGetAsEntry === "function") {
+      const entry = item.webkitGetAsEntry();
+      if (entry) {
+        rawEntries.push(entry);
+        continue;
+      }
+    }
+    if (typeof item.getAsFile === "function") {
+      const file = item.getAsFile();
+      if (file) rawEntries.push({ isFile: true, _file: file, name: file.name });
+    }
+  }
+  if (!rawEntries.length) {
+    const files = dataTransfer && dataTransfer.files ? Array.from(dataTransfer.files) : [];
+    return files.map((file) => ({ file, relativePath: "" }));
+  }
+  const out = [];
+  const walk = async (entry, prefix) => {
+    if (entry.isFile) {
+      const file = entry._file || await new Promise((resolve, reject) => entry.file(resolve, reject));
+      out.push({ file, relativePath: prefix + entry.name });
+      return;
+    }
+    if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const children = [];
+      for (;;) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!batch || !batch.length) break;
+        children.push(...batch);
+      }
+      for (const child of children) await walk(child, `${prefix}${entry.name}/`);
+    }
+  };
+  for (const entry of rawEntries) await walk(entry, "");
+  return out;
+}
+
+function setupDrop(el, onEntries) {
   ["dragenter", "dragover"].forEach((ev) => el.addEventListener(ev, (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -280,8 +348,11 @@ function setupDrop(el, onFile) {
     el.classList.remove("drag-over");
   }));
   el.addEventListener("drop", (e) => {
-    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file) onFile(file);
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    collectDroppedEntries(dt)
+      .then((entries) => { if (entries.length) onEntries(entries); })
+      .catch((err) => showAlert(`读取拖入文件失败：${err.message}`, "error"));
   });
   el.addEventListener("click", (e) => {
     if (e.target.closest("button")) return;
@@ -300,27 +371,66 @@ function setupDrop(el, onFile) {
 // ---------------------------------------------------------------------
 // 上传与检测
 // ---------------------------------------------------------------------
-function uploadFile(file) {
+function pickEntryFile(files) {
+  if (!files || !files.length) return null;
+  const hintRe = /(controller|control|algo|algorithm|model|plant|main|ctrl)/i;
+  const skipRe = /^(__init__|base|helper|helpers|util|utils|common|config)\.py$/i;
+  const scored = files.map((item, index) => {
+    const rel = String(item.relative_path || item.name || "").replace(/\\/g, "/");
+    const depth = rel.split("/").filter(Boolean).length || 1;
+    const base = String(item.name || basename(item.path) || "").toLowerCase();
+    let score = 0;
+    if (depth === 1) score += 30;
+    else if (depth === 2) score += 10;
+    if (hintRe.test(base)) score += 50;
+    if (skipRe.test(base)) score -= 40;
+    if (base === "__init__.py") score -= 60;
+    return { item, score, depth, index };
+  });
+  scored.sort((a, b) => b.score - a.score || a.depth - b.depth || a.index - b.index);
+  return scored[0].item;
+}
+
+function readFileDataUrl(file) {
   return new Promise((resolve, reject) => {
-    if (file.size > 128 * 1024 * 1024) {
-      reject(new Error("文件超过 128 MB 上限"));
-      return;
-    }
     const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const res = await api("/api/upload", {
-          method: "POST",
-          body: JSON.stringify({ filename: file.name, data_base64: reader.result }),
-        });
-        resolve(res);
-      } catch (err) {
-        reject(err);
-      }
-    };
-    reader.onerror = () => reject(new Error("读取本地文件失败"));
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error(`读取本地文件失败：${file.name}`));
     reader.readAsDataURL(file);
   });
+}
+
+async function uploadFiles(entries) {
+  if (!entries || !entries.length) throw new Error("未选择文件");
+  if (entries.length > 200) throw new Error("一次最多上传 200 个文件");
+  let total = 0;
+  for (const entry of entries) {
+    if (entry.file.size > 128 * 1024 * 1024) throw new Error(`文件 ${entry.file.name} 超过 128 MB 上限`);
+    total += entry.file.size;
+  }
+  if (total > 90 * 1024 * 1024) throw new Error("本次上传文件总大小超过约 90 MB 上限");
+  const items = [];
+  for (const entry of entries) {
+    const data = await readFileDataUrl(entry.file);
+    const item = { filename: entry.file.name, data_base64: data };
+    if (entry.relativePath) item.relative_path = entry.relativePath;
+    items.push(item);
+  }
+  const payload = items.length === 1 && !items[0].relative_path
+    ? { filename: items[0].filename, data_base64: items[0].data_base64 }
+    : { files: items };
+  const res = await api("/api/upload", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (!res.files || !res.files.length) {
+    res.files = [{ path: res.path, name: res.name, size: res.size, relative_path: res.name }];
+  }
+  return res;
+}
+
+function uploadFile(file) {
+  return uploadFiles([{ file, relativePath: "" }]);
 }
 
 async function importPlant(file, type) {
@@ -331,7 +441,7 @@ async function importPlant(file, type) {
   setBusy(true);
   try {
     const up = await uploadFile(file);
-    state.plant = { type, path: up.path, name: up.name, size: up.size, class_name: null };
+    state.plant = { type, path: up.path, name: up.name, size: up.size, class_name: null, files: up.files };
     state.preset = null;
     await inspectResources(true);
   } catch (err) {
@@ -341,14 +451,43 @@ async function importPlant(file, type) {
   }
 }
 
-async function importController(file) {
+async function importPlantPython(entries) {
   if (!guardIdle()) return;
-  const ext = file.name.toLowerCase().slice(file.name.lastIndexOf("."));
-  if (ext !== ".py") { showAlert("控制器需要选择 .py 文件", "error"); return; }
+  const pyEntries = entries.filter((entry) => entry.file.name.toLowerCase().endsWith(".py"));
+  if (!pyEntries.length) { showAlert("Python 模型需要选择 .py 文件", "error"); return; }
   setBusy(true);
   try {
-    const up = await uploadFile(file);
-    state.controller = { path: up.path, name: up.name, size: up.size, class_name: null };
+    const up = await uploadFiles(pyEntries);
+    const files = (up.files || []).filter((item) => String(item.name || "").toLowerCase().endsWith(".py"));
+    const entry = pickEntryFile(files);
+    if (!entry) throw new Error("上传结果中没有可用的 .py 文件");
+    state.plant = {
+      type: "python", path: entry.path, name: entry.name, size: entry.size,
+      class_name: null, files,
+    };
+    state.preset = null;
+    await inspectResources(true);
+  } catch (err) {
+    showAlert(`上传被控对象失败：${err.message}`, "error");
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function importController(entries) {
+  if (!guardIdle()) return;
+  const pyEntries = entries.filter((entry) => entry.file.name.toLowerCase().endsWith(".py"));
+  if (!pyEntries.length) { showAlert("控制器需要选择 .py 文件", "error"); return; }
+  setBusy(true);
+  try {
+    const up = await uploadFiles(pyEntries);
+    const files = (up.files || []).filter((item) => String(item.name || "").toLowerCase().endsWith(".py"));
+    const entry = pickEntryFile(files);
+    if (!entry) throw new Error("上传结果中没有可用的 .py 文件");
+    state.controller = {
+      path: entry.path, name: entry.name, size: entry.size,
+      class_name: null, files,
+    };
     state.preset = null;
     await inspectResources(true);
   } catch (err) {
@@ -358,10 +497,24 @@ async function importController(file) {
   }
 }
 
+function switchEntryFile(role, path) {
+  if (!guardIdle()) return;
+  const rec = role === "plant" ? state.plant : state.controller;
+  if (!rec || !rec.files) return;
+  const chosen = rec.files.find((item) => normPath(item.path) === normPath(path));
+  if (!chosen || normPath(rec.path) === normPath(chosen.path)) return;
+  rec.path = chosen.path;
+  rec.name = chosen.name;
+  rec.size = chosen.size;
+  rec.class_name = null;
+  state.preset = null;
+  inspectResources();
+}
+
 async function loadExample(example) {
   if (!example || !guardIdle()) return;
-  state.plant = { type: example.plant.type, path: example.plant.path, name: basename(example.plant.path), class_name: null };
-  state.controller = { path: example.controller.path, name: basename(example.controller.path), class_name: example.controller.class_name || null };
+  state.plant = { type: example.plant.type, path: example.plant.path, name: basename(example.plant.path), class_name: null, files: [] };
+  state.controller = { path: example.controller.path, name: basename(example.controller.path), class_name: example.controller.class_name || null, files: [] };
   state.preset = example.id;
   setBusy(true);
   try {
@@ -473,6 +626,43 @@ function renderImportCards() {
   renderControllerCard();
 }
 
+function fileBundleOf(rec) {
+  if (!rec || rec.type === "fmu") return [];
+  return Array.isArray(rec.files) ? rec.files : [];
+}
+
+function renderFileBundle(boxId, rec) {
+  const box = $(boxId);
+  const files = fileBundleOf(rec);
+  if (files.length <= 1) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = `<span class="bundle-label">已上传 ${files.length} 个文件</span>` + files.map((item) => {
+    const rel = item.relative_path || item.name || basename(item.path);
+    const isEntry = normPath(item.path) === normPath(rec.path);
+    return `<span class="bundle-chip${isEntry ? " entry" : ""}" title="${esc(item.path || "")}">${esc(rel)}${isEntry ? " · 入口" : ""}</span>`;
+  }).join("");
+}
+
+function renderEntrySelect(wrapId, selectId, rec) {
+  const wrap = $(wrapId);
+  const select = $(selectId);
+  const files = fileBundleOf(rec);
+  if (files.length > 1) {
+    wrap.classList.remove("hidden");
+    select.innerHTML = files.map((item) => {
+      const rel = item.relative_path || item.name || basename(item.path);
+      return `<option value="${esc(item.path)}" ${normPath(item.path) === normPath(rec.path) ? "selected" : ""}>${esc(rel)}</option>`;
+    }).join("");
+  } else {
+    wrap.classList.add("hidden");
+    select.innerHTML = "";
+  }
+}
+
 function renderPlantCard() {
   const has = !!state.plant;
   $("plantDrop").classList.toggle("hidden", has);
@@ -480,13 +670,18 @@ function renderPlantCard() {
   if (!has) return;
   const p = state.plant;
   const det = state.det && state.det.plant;
-  $("plantFileName").textContent = p.name || basename(p.path);
-  $("plantFileName").title = p.path || "";
+  const files = fileBundleOf(p);
+  $("plantFileName").textContent = files.length > 1
+    ? `${p.name || basename(p.path)} 等 ${files.length} 个文件`
+    : (p.name || basename(p.path));
+  $("plantFileName").title = files.length > 1 ? files.map((item) => item.path).join("\n") : (p.path || "");
   $("plantFileGlyph").textContent = p.type === "fmu" ? "FMU" : "PY";
   $("plantFileGlyph").className = `file-glyph ${p.type === "fmu" ? "fmu" : "py"}`;
   $("plantFileType").textContent = p.type === "fmu"
     ? "FMI 2.0 Co-Simulation 模型"
     : `Python 模型${det ? " · " + det.step_signature : ""}`;
+  renderFileBundle("plantFilesBox", p);
+  renderEntrySelect("plantEntryWrap", "plantEntrySelect", p);
 
   const classes = det ? det.classes || [] : [];
   const wrap = $("plantClassWrap");
@@ -526,9 +721,14 @@ function renderControllerCard() {
   if (!has) return;
   const c = state.controller;
   const det = state.det && state.det.controller;
-  $("controllerFileName").textContent = c.name || basename(c.path);
-  $("controllerFileName").title = c.path || "";
+  const files = fileBundleOf(c);
+  $("controllerFileName").textContent = files.length > 1
+    ? `${c.name || basename(c.path)} 等 ${files.length} 个文件`
+    : (c.name || basename(c.path));
+  $("controllerFileName").title = files.length > 1 ? files.map((item) => item.path).join("\n") : (c.path || "");
   $("controllerFileType").textContent = det ? `${det.class_name} · ${det.step_signature}` : "Python 控制器";
+  renderFileBundle("controllerFilesBox", c);
+  renderEntrySelect("controllerEntryWrap", "controllerEntrySelect", c);
 
   const classes = det ? det.classes || [] : [];
   const wrap = $("controllerClassWrap");

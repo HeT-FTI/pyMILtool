@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 from gui.app_paths import is_frozen, resource_root, static_dir, workspace_root
@@ -19,6 +19,7 @@ from gui.auto_wire import InspectionError, detect, examples, weather_options
 from gui.sim_runner import JobBusyError, JobManager
 
 MAX_BODY_BYTES = 128 * 1024 * 1024
+MAX_UPLOAD_FILES = 200
 _ALLOWED_UPLOAD_EXT = {".fmu", ".py", ".csv"}
 _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -31,6 +32,53 @@ _CONTENT_TYPES = {
     ".csv": "text/csv; charset=utf-8",
     ".yaml": "text/yaml; charset=utf-8",
 }
+
+
+def _sanitize_path_segment(segment: str) -> str:
+    cleaned = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]", "_", segment)
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError("上传路径非法")
+    return cleaned
+
+
+def _safe_relative_upload_path(raw_relative: Any, fallback_name: str) -> str:
+    """将浏览器传来的相对路径（文件夹上传时含子目录）规范为目录内安全相对路径。"""
+    text = str(raw_relative or "").replace("\\", "/").strip()
+    if not text:
+        return fallback_name
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError("上传路径非法：不能包含 ..")
+    cleaned = [_sanitize_path_segment(p) for p in parts]
+    if os.path.splitext(cleaned[-1])[1].lower() not in _ALLOWED_UPLOAD_EXT:
+        cleaned.append(fallback_name)
+    return "/".join(cleaned)
+
+
+def _decode_upload_item(item: Any, index: int) -> Tuple[str, str, bytes]:
+    if not isinstance(item, dict):
+        raise ValueError(f"第 {index + 1} 个上传项格式错误")
+    raw_name = str(item.get("filename") or "").strip()
+    filename = os.path.basename(raw_name.replace("\\", "/"))
+    if not filename or filename in (".", ".."):
+        raise ValueError("缺少文件名")
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in _ALLOWED_UPLOAD_EXT:
+        raise ValueError("仅支持导入 .fmu、.py 或 .csv 文件")
+    b64 = str(item.get("data_base64") or "")
+    if "," in b64 and b64.startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+    try:
+        content = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"上传文件 {filename} 内容不是有效的 base64") from exc
+    if not content:
+        raise ValueError(f"上传文件 {filename} 为空")
+    if len(content) > MAX_BODY_BYTES:
+        raise ValueError(f"上传文件 {filename} 过大")
+    safe_name = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]", "_", filename)
+    rel = _safe_relative_upload_path(item.get("relative_path"), safe_name)
+    return rel, safe_name, content
 
 
 class AppState:
@@ -272,32 +320,42 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post_upload(self) -> None:
         data = self._read_json()
-        raw_name = str(data.get("filename") or "").strip()
-        filename = os.path.basename(raw_name.replace("\\", "/"))
-        if not filename or filename in (".", ".."):
-            raise ValueError("缺少文件名")
-        ext = os.path.splitext(filename)[1].lower()
-        if ext not in _ALLOWED_UPLOAD_EXT:
-            raise ValueError("仅支持导入 .fmu、.py 或 .csv 文件")
-        b64 = str(data.get("data_base64") or "")
-        if "," in b64 and b64.startswith("data:"):
-            b64 = b64.split(",", 1)[1]
-        try:
-            content = base64.b64decode(b64, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError("上传文件内容不是有效的 base64") from exc
-        if not content:
-            raise ValueError("上传文件为空")
-        if len(content) > MAX_BODY_BYTES:
-            raise ValueError("上传文件过大")
-        safe_name = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]", "_", filename)
+        raw_items = data.get("files")
+        if raw_items is None:
+            raw_items = [{"filename": data.get("filename"), "data_base64": data.get("data_base64")}]
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("缺少上传文件")
+        if len(raw_items) > MAX_UPLOAD_FILES:
+            raise ValueError(f"一次最多上传 {MAX_UPLOAD_FILES} 个文件")
+
+        decoded: List[Tuple[str, str, bytes]] = []
+        seen = set()
+        for index, item in enumerate(raw_items):
+            rel, safe_name, content = _decode_upload_item(item, index)
+            if rel in seen:
+                raise ValueError(f"上传文件路径重复: {rel}")
+            seen.add(rel)
+            decoded.append((rel, safe_name, content))
+
+        # 同一次请求的文件写入同一个导入目录，保证相对导入与同目录导入可解析
         folder = os.path.join(self.state.workspace, "imports",
                               f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}")
         os.makedirs(folder, exist_ok=True)
-        target = os.path.join(folder, safe_name)
-        with open(target, "wb") as f:
-            f.write(content)
-        self._send_json(200, {"ok": True, "path": target, "name": safe_name, "size": len(content)})
+        results: List[Dict[str, Any]] = []
+        for rel, safe_name, content in decoded:
+            target = os.path.join(folder, *rel.split("/"))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as f:
+                f.write(content)
+            results.append({
+                "path": target, "name": safe_name,
+                "relative_path": rel, "size": len(content),
+            })
+        first = results[0]
+        self._send_json(200, {
+            "ok": True, "folder": folder, "files": results,
+            "path": first["path"], "name": first["name"], "size": first["size"],
+        })
 
     def _post_inspect(self) -> None:
         data = self._read_json()

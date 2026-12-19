@@ -61,14 +61,16 @@
 
             <div id="plantDrop" class="dropzone" tabindex="0" role="button" aria-label="导入被控对象 FMU 或 Python 文件">
               <div class="dz-icon"><svg viewBox="0 0 24 24" width="26" height="26" fill="none"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
-              <div class="dz-text"><strong>拖入文件，或点击导入</strong><span>支持 .fmu 模型与 .py 模型脚本</span></div>
+              <div class="dz-text"><strong>拖入文件，或点击导入</strong><span>支持 .fmu 模型与 .py 模型脚本（多个 .py 可一起选中或整文件夹导入）</span></div>
               <div class="dz-actions">
                 <button id="plantFmuBtn" class="btn primary sm" type="button">选择 FMU</button>
                 <button id="plantPyBtn" class="btn secondary sm" type="button">选择 .py</button>
+                <button id="plantPyDirBtn" class="btn secondary sm" type="button">选择文件夹</button>
               </div>
             </div>
             <input id="plantFmuInput" type="file" accept=".fmu" hidden>
-            <input id="plantPyInput" type="file" accept=".py" hidden>
+            <input id="plantPyInput" type="file" accept=".py" multiple hidden>
+            <input id="plantPyDirInput" type="file" webkitdirectory multiple hidden>
 
             <div id="plantLoaded" class="loaded hidden">
               <div class="file-row">
@@ -78,6 +80,11 @@
                   <button id="plantReplaceFmuBtn" class="btn secondary sm" type="button">更换 FMU</button>
                   <button id="plantReplacePyBtn" class="btn secondary sm" type="button">更换 .py</button>
                 </div>
+              </div>
+              <div id="plantFilesBox" class="bundle-box hidden"></div>
+              <div id="plantEntryWrap" class="inline-field hidden">
+                <label for="plantEntrySelect">入口文件</label>
+                <select id="plantEntrySelect"></select>
               </div>
               <div id="plantClassWrap" class="inline-field hidden">
                 <label for="plantClassSelect">模型类</label>
@@ -98,12 +105,14 @@
 
             <div id="controllerDrop" class="dropzone" tabindex="0" role="button" aria-label="导入控制器 Python 文件">
               <div class="dz-icon"><svg viewBox="0 0 24 24" width="26" height="26" fill="none"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
-              <div class="dz-text"><strong>拖入控制器脚本，或点击导入</strong><span>支持关键字入参、字典入参、标量/字典返回</span></div>
+              <div class="dz-text"><strong>拖入控制器脚本，或点击导入</strong><span>支持单个/多个 .py（含相对导入）或整文件夹导入，自动识别 step() 接口</span></div>
               <div class="dz-actions">
                 <button id="controllerPickBtn" class="btn primary sm" type="button">选择控制器 .py</button>
+                <button id="controllerPickDirBtn" class="btn secondary sm" type="button">选择文件夹</button>
               </div>
             </div>
-            <input id="controllerInput" type="file" accept=".py" hidden>
+            <input id="controllerInput" type="file" accept=".py" multiple hidden>
+            <input id="controllerDirInput" type="file" webkitdirectory multiple hidden>
 
             <div id="controllerLoaded" class="loaded hidden">
               <div class="file-row">
@@ -112,6 +121,11 @@
                 <div class="file-actions">
                   <button id="controllerReplaceBtn" class="btn secondary sm" type="button">更换</button>
                 </div>
+              </div>
+              <div id="controllerFilesBox" class="bundle-box hidden"></div>
+              <div id="controllerEntryWrap" class="inline-field hidden">
+                <label for="controllerEntrySelect">入口文件</label>
+                <select id="controllerEntrySelect"></select>
               </div>
               <div id="controllerClassWrap" class="inline-field hidden">
                 <label for="controllerClassSelect">算法类</label>
