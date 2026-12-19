@@ -471,3 +471,48 @@ tbody tr:hover td { background: #f1faf8; }
   .form-grid-3 { grid-template-columns: 1fr 1fr; }
   .result-head { align-items: flex-start; }
 }
+
+/* ---------- 批量测试 ---------- */
+.batch-card { padding: 19px 20px 18px; }
+.batch-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.batch-step { display: flex; gap: 11px; padding: 13px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: #f8fbfb; }
+.batch-step-no { flex: 0 0 auto; width: 24px; height: 24px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: #fff; background: linear-gradient(135deg, #0f766e, #0e7490); }
+.batch-step-body { min-width: 0; display: flex; flex-direction: column; gap: 7px; align-items: flex-start; }
+.batch-step-body h4 { margin: 0; font-size: 13.5px; font-weight: 650; }
+.batch-step-body p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.batch-upload-row, .compare-picker { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.batch-file-name { font-size: 12px; color: var(--muted); font-family: var(--mono); word-break: break-all; }
+.batch-validate { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: #fbfdfd; }
+.batch-validate.has-error { border-color: #f3c4c4; background: #fff8f8; }
+.batch-validate-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-2); margin-bottom: 8px; }
+.batch-issue-list { margin: 0 0 8px; padding-left: 18px; font-size: 12.5px; line-height: 1.6; }
+.batch-issue-list.errors { color: #a61b1b; }
+.batch-issue-list.warnings { color: #8a5208; list-style: disc; padding: 0 0 0 18px; border: 0; background: transparent; margin-bottom: 8px; }
+.batch-current { margin-top: 9px; font-size: 12.5px; color: var(--muted); }
+.batch-table { width: 100%; border-collapse: collapse; font-size: 12.5px; white-space: nowrap; }
+.batch-table th, .batch-table td { padding: 8px 11px; border-bottom: 1px solid #edf2f3; text-align: left; }
+.batch-table th { position: sticky; top: 0; z-index: 1; background: #f1f7f8; color: #36535d; font-weight: 650; font-size: 12px; }
+.batch-table td.num, .batch-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.batch-table tr:last-child td { border-bottom: 0; }
+.batch-table tr.is-baseline td { background: #f4faf9; }
+.batch-status { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid transparent; }
+.batch-status.succeeded { color: #0c6a61; background: #e3f5f1; border-color: #bfe5de; }
+.batch-status.failed { color: #a61b1b; background: #fdecec; border-color: #f6c6c6; }
+.batch-status.running { color: #0e5f7a; background: #e3f4fb; border-color: #b9e0f2; }
+.batch-status.queued { color: #5c6f78; background: #eef3f5; border-color: #d9e3e7; }
+.batch-status.skipped, .batch-status.cancelled { color: #7a6a3c; background: #fbf4df; border-color: #eedfb0; }
+.batch-cell-progress { display: inline-flex; align-items: center; gap: 6px; min-width: 96px; }
+.batch-cell-progress .bar { flex: 1; height: 6px; border-radius: 999px; background: #e5edef; overflow: hidden; }
+.batch-cell-progress .bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #0d9488, #38bdf8); }
+.batch-delta { display: inline-block; margin-left: 6px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.batch-delta.pos { color: #b45309; }
+.batch-delta.neg { color: #1d4ed8; }
+.batch-base-tag { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 10.5px; color: #0c6a61; background: #e3f5f1; }
+.batch-links { display: inline-flex; gap: 9px; }
+.batch-links a { color: var(--teal); text-decoration: underline; text-underline-offset: 2px; }
+.batch-ellipsis { max-width: 260px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; display: inline-block; color: #a61b1b; }
+.compare-picker label { font-size: 12.5px; color: var(--muted); font-weight: 600; }
+.compare-picker select { min-width: 150px; }
+@media (max-width: 900px) {
+  .batch-steps { grid-template-columns: 1fr; }
+}

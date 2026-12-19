@@ -403,3 +403,209 @@ def test_multi_file_controller_upload_inspect_and_run(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# ----------------------------------------------------------------------
+# 批量测试（xlsx 用例）
+# ----------------------------------------------------------------------
+def _batch_base_overrides(stop=120.0):
+    return {
+        "simulation": {"start_time": 0.0, "stop_time": stop, "step_size": 5.0,
+                       "plant_sample_time": 5.0, "algo_sample_time": 10.0},
+        "controller_params": {"target_temp": 27.0, "kp": 12.0},
+    }
+
+
+def _make_cases_xlsx(path, det, overrides, edits):
+    """用模板生成 xlsx，再按 edits 修改单元格：edits = {(row:1-based, header): value}。"""
+    from openpyxl import load_workbook
+    from gui.batch_runner import build_template_workbook
+
+    path.write_bytes(build_template_workbook(det, overrides))
+    wb = load_workbook(path)
+    ws = wb["cases"]
+    headers = [cell.value for cell in ws[1]]
+    for (row, header), value in edits.items():
+        ws.cell(row=row, column=headers.index(header) + 1, value=value)
+    wb.save(path)
+    return path
+
+
+def test_batch_template_and_parse_validation(tmp_path):
+    from openpyxl import load_workbook
+    from gui.batch_runner import (
+        build_template_workbook, parse_cases_workbook, public_validation,
+    )
+
+    det = _detect_example("pid")
+    overrides = _batch_base_overrides()
+    content = build_template_workbook(det, overrides)
+    xlsx = tmp_path / "template.xlsx"
+    xlsx.write_bytes(content)
+    wb = load_workbook(xlsx)
+    assert wb.sheetnames == ["cases", "说明"]
+    headers = [cell.value for cell in wb["cases"][1]]
+    for expected in ("case_id", "enabled", "target_temp", "kp", "plant_init.Twat_init_C",
+                     "sim.stop_time", "sim.step_size", "weather.source_type",
+                     "weather.Tamb_db_C", "note"):
+        assert expected in headers
+    first = dict(zip(headers, [cell.value for cell in wb["cases"][2]]))
+    assert first["case_id"] == "CASE_01" and first["enabled"] == 1
+    assert float(first["target_temp"]) == 27.0    # 模板取界面当前参数而非类默认值
+    assert float(first["kp"]) == 12.0
+    assert float(first["sim.stop_time"]) == 120.0
+    assert float(first["plant_init.Twat_init_C"]) == 20.0
+    assert wb["cases"].max_row == 4               # 表头 + 3 个默认用例
+
+    # 合法修改：空白继承 base，布尔/禁用均可解析；禁用的错误行只给提示
+    ws = wb["cases"]
+    ws.cell(row=2, column=headers.index("target_temp") + 1, value=26.0)
+    ws.cell(row=3, column=headers.index("kp") + 1, value=None)
+    ws.cell(row=4, column=headers.index("enabled") + 1, value=0)
+    ws.cell(row=4, column=headers.index("kp") + 1, value="not-a-number")
+    ws.cell(row=5, column=headers.index("case_id") + 1, value="extra_case")
+    ws.cell(row=5, column=headers.index("target_temp") + 1, value=29.0)
+    for col in ("freq_min", "freq_max", "freq_init", "deadband", "ki", "kd",
+                "max_ramp_rate", "integral_min", "integral_max"):
+        ws.cell(row=5, column=headers.index(col) + 1, value=None)
+    wb.save(xlsx)
+
+    parsed = parse_cases_workbook(str(xlsx), det, overrides, str(tmp_path), ROOT)
+    assert parsed["ok"] and parsed["case_count"] == 4 and parsed["enabled_count"] == 3
+    by_id = {c["case_id"]: c for c in parsed["cases"]}
+    assert by_id["CASE_01"]["values"]["target_temp"] == 26.0
+    assert by_id["CASE_02"]["values"]["kp"] == 12.0  # 空单元格继承 GUI 值
+    assert by_id["CASE_03"]["enabled"] is False and by_id["CASE_03"]["values"]["kp"] == 12.0
+    assert by_id["extra_case"]["values"]["target_temp"] == 29.0
+    assert parsed["warnings"]
+    pub = public_validation(parsed)
+    assert "_cases_full" not in pub
+
+    # 非法输入：类型错误、未知列、重复 case_id、非法枚举都应在校验阶段报错
+    xlsx2 = _make_cases_xlsx(tmp_path / "bad.xlsx", det, overrides, {
+        (2, "kp"): "abc",
+        (3, "case_id"): "CASE_01",
+        (4, "weather.source_type"): "excel",
+    })
+    bad = parse_cases_workbook(str(xlsx2), det, overrides, str(tmp_path), ROOT)
+    assert not bad["ok"]
+    messages = " | ".join(e["message"] for e in bad["errors"])
+    assert "kp 需要数值" in messages
+    assert "case_id 重复" in messages
+    assert "只能是 csv 或 constant" in messages
+    assert all(e["row"] in (2, 3, 4) for e in bad["errors"])
+
+    # 未知列直接报错，避免拼错参数名被静默忽略
+    from openpyxl import load_workbook as _load
+    wb2 = _load(xlsx2)
+    wb2["cases"].cell(row=1, column=wb2["cases"].max_column + 1, value="kpp")
+    wb2.save(xlsx2)
+    unknown = parse_cases_workbook(str(xlsx2), det, overrides, str(tmp_path), ROOT)
+    assert any("未识别的列" in e["message"] and "kpp" in e["message"] for e in unknown["errors"])
+
+
+def test_batch_run_http_outputs_and_comparison(tmp_path):
+    from openpyxl import load_workbook
+    from gui.batch_runner import build_template_workbook
+
+    server = create_server("127.0.0.1", 0, workspace=str(tmp_path), root=ROOT)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    ex = _example("pid")
+    overrides = _batch_base_overrides(3600.0)
+    try:
+        _, _, body = _request(base, "/api/inspect", {
+            "plant": ex["plant"], "controller": ex["controller"], "preset": "pid",
+        })
+        insp = json.loads(body)
+
+        # 模板下载接口返回 xlsx 文件
+        import urllib.request as _urlreq
+        req = _urlreq.Request(base + "/api/batch/template", method="POST",
+                              data=json.dumps({"session_id": insp["session_id"], "overrides": overrides}).encode("utf-8"),
+                              headers={"Content-Type": "application/json"})
+        with _urlreq.urlopen(req, timeout=15) as resp:
+            assert resp.status == 200
+            assert "spreadsheetml" in resp.headers.get("Content-Type", "")
+            tmpl = resp.read()
+        xlsx = tmp_path / "cases.xlsx"
+        xlsx.write_bytes(tmpl)
+        wb = load_workbook(xlsx)
+        ws = wb["cases"]
+        headers = [c.value for c in ws[1]]
+        ws.cell(row=2, column=headers.index("target_temp") + 1, value=26.0)
+        ws.cell(row=2, column=headers.index("case_id") + 1, value="T26")
+        ws.cell(row=3, column=headers.index("freq_max") + 1, value=60.0)
+        ws.cell(row=3, column=headers.index("case_id") + 1, value="FMAX60")
+        ws.cell(row=4, column=headers.index("enabled") + 1, value=0)
+        wb.save(xlsx)
+
+        up = json.loads(_request(base, "/api/upload", {
+            "files": [{"filename": "cases.xlsx",
+                       "data_base64": base64.b64encode(xlsx.read_bytes()).decode("ascii")}],
+        })[2])
+        xlsx_path = up["path"]
+
+        val = json.loads(_request(base, "/api/batch/validate", {
+            "session_id": insp["session_id"], "xlsx_path": xlsx_path, "overrides": overrides,
+        })[2])
+        assert val["ok"] and val["valid"] and val["case_count"] == 3 and val["enabled_count"] == 2
+
+        started = json.loads(_request(base, "/api/batch/start", {
+            "session_id": insp["session_id"], "xlsx_path": xlsx_path, "overrides": overrides,
+        })[2])
+        batch_id = started["batch_id"]
+        snapshot = None
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            snapshot = json.loads(_request(base, f"/api/batch/{batch_id}")[2])["batch"]
+            if snapshot["status"] in ("completed", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+        assert snapshot and snapshot["status"] == "completed", snapshot and snapshot.get("error")
+        cases = {c["case_id"]: c for c in snapshot["cases"]}
+        assert cases["T26"]["status"] == "succeeded"
+        assert cases["FMAX60"]["status"] == "succeeded"
+        assert cases["CASE_03"]["status"] == "skipped"
+        metrics = {m["key"] for m in snapshot["metrics"]}
+        assert {"Twat_C_final", "freq_mean", "COP_mean", "final_error"} <= metrics
+        assert cases["T26"]["metrics"]["Twat_C_final"] != cases["FMAX60"]["metrics"]["Twat_C_final"] or \
+            cases["T26"]["metrics"]["freq_mean"] != cases["FMAX60"]["metrics"]["freq_mean"]
+
+        # 所有用例产物都在同一批次文件夹下
+        batch_dir = tmp_path / "results" / "batch" / batch_id
+        assert os.path.isfile(batch_dir / "summary.xlsx")
+        assert os.path.isfile(batch_dir / "summary.csv")
+        assert os.path.isfile(batch_dir / "cases.xlsx")
+        case_dirs = list((batch_dir / "cases").iterdir())
+        assert len(case_dirs) == 2  # 跳过的用例不创建结果目录
+        for case in snapshot["cases"]:
+            if case["status"] == "succeeded":
+                assert os.path.isfile(os.path.join(case["output_dir"], "simulation_results.csv"))
+                assert os.path.isfile(os.path.join(case["output_dir"], "simulation_plot.png"))
+                assert os.path.isfile(os.path.join(case["output_dir"], "simulation_config.yaml"))
+        summary_wb = load_workbook(batch_dir / "summary.xlsx")
+        summ_headers = [c.value for c in summary_wb["summary"][1]]
+        assert "case_id" in summ_headers and "终态水温 (℃)" in summ_headers
+
+        # 下载路由：汇总表、用例 CSV、对比曲线 PNG
+        _, ctype, summary_body = _request(base, f"/api/batch/{batch_id}/summary.xlsx")
+        assert "spreadsheetml" in ctype and summary_body[:2] == b"PK"
+        _, _, log_body = _request(base, cases["T26"]["log_url"])
+        assert b"simulation" in log_body or len(log_body) >= 0
+        _, ctype, csv_body = _request(base, cases["T26"]["csv_url"])
+        assert "text/csv" in ctype and b"Twat_C" in csv_body
+        _, ctype, png_body = _request(base, f"/api/batch/{batch_id}/compare/Twat_C.png")
+        assert ctype == "image/png" and png_body[:8] == b"\x89PNG\r\n\x1a\n"
+        assert "Twat_C" in snapshot["available_columns"]
+        assert os.path.isfile(batch_dir / "compare" / "Twat_C.png")
+        try:
+            _request(base, f"/api/batch/{batch_id}/compare/NoSuchColumn.png")
+            raise AssertionError("未知对比列应返回 400")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

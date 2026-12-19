@@ -16,11 +16,13 @@ from urllib.parse import unquote, urlparse
 
 from gui.app_paths import is_frozen, resource_root, static_dir, workspace_root
 from gui.auto_wire import InspectionError, detect, examples, weather_options
+from gui.batch_runner import (BatchManager, build_template_workbook,
+                              parse_cases_workbook, public_validation)
 from gui.sim_runner import JobBusyError, JobManager
 
 MAX_BODY_BYTES = 128 * 1024 * 1024
 MAX_UPLOAD_FILES = 200
-_ALLOWED_UPLOAD_EXT = {".fmu", ".py", ".csv"}
+_ALLOWED_UPLOAD_EXT = {".fmu", ".py", ".csv", ".xlsx"}
 _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -31,6 +33,8 @@ _CONTENT_TYPES = {
     ".json": "application/json; charset=utf-8",
     ".csv": "text/csv; charset=utf-8",
     ".yaml": "text/yaml; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
 
 
@@ -87,6 +91,7 @@ class AppState:
         self.root = os.path.abspath(root)
         os.makedirs(os.path.join(self.workspace, "imports"), exist_ok=True)
         self.jobs = JobManager(self.workspace, self.root)
+        self.batches = BatchManager(self.workspace, self.root)
         self.detections: Dict[str, Dict[str, Any]] = {}
         self.detections_order = []
         self.lock = threading.Lock()
@@ -230,6 +235,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/bootstrap":
                 self._get_bootstrap()
+            elif path.startswith("/api/batch/"):
+                self._get_batch_route(path)
             elif path.startswith("/api/jobs/"):
                 self._get_job_route(path)
             elif path.startswith("/api/"):
@@ -253,6 +260,63 @@ class Handler(BaseHTTPRequestHandler):
             "examples": examples(self.state.root),
             "weather_options": weather_options(self.state.root),
         })
+
+    def _get_batch_route(self, path: str) -> None:
+        parts = [p for p in path.split("/") if p]
+        # ["api","batch",id] / ["api","batch",id,"summary.xlsx"|"summary.csv"]
+        # / ["api","batch",id,"compare",col.png] / ["api","batch",id,"cases",idx,"csv|plot|config|log"]
+        if len(parts) < 3:
+            self._error(404, "批量任务不存在")
+            return
+        batch_id = parts[2]
+        batch = self.state.batches.get(batch_id)
+        if batch is None:
+            self._error(404, "批量任务不存在或服务已重启")
+            return
+        if len(parts) == 3:
+            self._send_json(200, {"ok": True, "batch": batch.snapshot()})
+            return
+        if len(parts) == 4:
+            resource = parts[3]
+            if resource == "summary.xlsx":
+                self._serve_file(batch.summary_path or "", f"batch_summary_{batch.id}.xlsx")
+            elif resource == "summary.csv":
+                self._serve_file(batch.summary_csv_path or "", f"batch_summary_{batch.id}.csv")
+            else:
+                self._error(404, "资源不存在")
+            return
+        if len(parts) == 5 and parts[3] == "compare":
+            column = parts[4]
+            if column.lower().endswith(".png"):
+                column = column[:-4]
+            try:
+                plot_path = self.state.batches.compare_plot(batch_id, column)
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            self._serve_file(plot_path, f"compare_{column}.png", inline=True)
+            return
+        if len(parts) == 6 and parts[3] == "cases":
+            try:
+                index = int(parts[4])
+                case = batch.cases[index]
+            except (ValueError, IndexError):
+                self._error(404, "用例不存在")
+                return
+            resource = parts[5]
+            safe_id = case.case_id or f"case_{index + 1}"
+            if resource == "csv":
+                self._serve_file(case.csv_path or "", f"{safe_id}_results.csv")
+            elif resource == "plot":
+                self._serve_file(case.plot_path or "", f"{safe_id}_plot.png", inline=True)
+            elif resource == "config":
+                self._serve_file(case.config_path or "", f"{safe_id}_config.yaml")
+            elif resource == "log":
+                self._serve_file(case.log_path or "", f"{safe_id}_log.txt", inline=True)
+            else:
+                self._error(404, "资源不存在")
+            return
+        self._error(404, "批量任务资源不存在")
 
     def _get_job_route(self, path: str) -> None:
         parts = [p for p in path.split("/") if p]
@@ -301,10 +365,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._post_inspect()
             elif path == "/api/run":
                 self._post_run()
+            elif path == "/api/batch/template":
+                self._post_batch_template()
+            elif path == "/api/batch/validate":
+                self._post_batch_validate()
+            elif path == "/api/batch/start":
+                self._post_batch_start()
             elif path == "/api/shutdown":
                 self._post_shutdown()
             elif re.fullmatch(r"/api/jobs/[^/]+/cancel", path):
                 self._post_cancel(path)
+            elif re.fullmatch(r"/api/batch/[^/]+/cancel", path):
+                self._post_batch_cancel(path)
             else:
                 self._error(404, "接口不存在")
         except InspectionError as exc:
@@ -379,8 +451,60 @@ class Handler(BaseHTTPRequestHandler):
         overrides = data.get("overrides") or {}
         if not isinstance(overrides, dict):
             raise ValueError("overrides 必须是 JSON 对象")
+        if self.state.batches.is_busy():
+            raise JobBusyError("已有批量测试正在运行，请等待完成或先停止该批次")
         job = self.state.jobs.start(det, overrides)
         self._send_json(200, {"ok": True, "job_id": job.id})
+
+    def _batch_detection(self, data: Dict[str, Any]):
+        sid = str(data.get("session_id") or "")
+        det = self.state.get_detection(sid)
+        if det is None:
+            raise ValueError("接口检测会话已过期，请重新检测模块")
+        overrides = data.get("overrides") or {}
+        if not isinstance(overrides, dict):
+            raise ValueError("overrides 必须是 JSON 对象")
+        return det, overrides
+
+    def _post_batch_template(self) -> None:
+        data = self._read_json()
+        det, overrides = self._batch_detection(data)
+        content = build_template_workbook(det, overrides)
+        headers = {
+            "Content-Disposition": 'attachment; filename="pyMILtool_batch_template.xlsx"',
+        }
+        self._send_bytes(200, content, _CONTENT_TYPES[".xlsx"], headers)
+
+    def _post_batch_validate(self) -> None:
+        data = self._read_json()
+        det, overrides = self._batch_detection(data)
+        xlsx_path = str(data.get("xlsx_path") or "")
+        if not xlsx_path:
+            raise ValueError("缺少用例表文件路径 xlsx_path")
+        result = parse_cases_workbook(xlsx_path, det, overrides,
+                                      workspace=self.state.workspace, root=self.state.root)
+        payload = {"ok": True, "valid": bool(result.get("ok"))}
+        for key, value in public_validation(result).items():
+            if key != "ok":
+                payload[key] = value
+        self._send_json(200, payload)
+
+    def _post_batch_start(self) -> None:
+        data = self._read_json()
+        det, overrides = self._batch_detection(data)
+        xlsx_path = str(data.get("xlsx_path") or "")
+        if not xlsx_path:
+            raise ValueError("缺少用例表文件路径 xlsx_path")
+        if self.state.jobs.is_busy():
+            raise JobBusyError("已有单次仿真正在运行，请等待完成或先停止该任务")
+        batch = self.state.batches.start(det, overrides, xlsx_path)
+        self._send_json(200, {"ok": True, "batch_id": batch.id})
+
+    def _post_batch_cancel(self, path: str) -> None:
+        parts = [p for p in path.split("/") if p]
+        batch_id = parts[2]
+        cancelled = self.state.batches.cancel(batch_id)
+        self._send_json(200, {"ok": True, "cancelled": cancelled})
 
     def _post_cancel(self, path: str) -> None:
         parts = [p for p in path.split("/") if p]

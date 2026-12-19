@@ -7,6 +7,7 @@ dsfinal.txt
 # GUI 运行副产物（用户上传的文件与 GUI 仿真结果，不入库）
 imports/
 results/gui/
+results/batch/
 
 # PyInstaller 打包产物
 build/

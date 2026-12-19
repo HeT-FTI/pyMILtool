@@ -312,6 +312,13 @@ class JobManager:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def is_busy(self) -> bool:
+        with self._lock:
+            if self._active_id is None:
+                return False
+            active = self._jobs.get(self._active_id)
+            return active is not None and active.status in ("queued", "running")
+
     def _run(self, job: Job) -> None:
         job.status = "running"
         job.started_at = time.time()

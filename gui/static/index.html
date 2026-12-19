@@ -275,6 +275,94 @@
           <pre id="logOutput">尚无运行日志。</pre>
         </article>
       </section>
+
+      <section class="section is-locked" id="batchSection">
+        <div class="section-heading">
+          <span class="step-no">05</span>
+          <div>
+            <h2>批量测试（xlsx 边界条件扫描）</h2>
+            <p>用一张 xlsx 定义多组参数 / 工况 / 时程边界条件：先下载当前参数模板，修改或新增 case 后上传，一键批量运行并在界面中对比差异。</p>
+          </div>
+          <div class="heading-tools">
+            <span id="batchSummaryBadge" class="summary-badge">尚未选择用例表</span>
+          </div>
+        </div>
+        <article class="card batch-card">
+          <div class="batch-steps">
+            <div class="batch-step">
+              <div class="batch-step-no">1</div>
+              <div class="batch-step-body">
+                <h4>下载参数模板</h4>
+                <p>按当前界面参数生成 xlsx：每行一个 case，预填控制器参数、初始化参数、时程与工况，并附「说明」工作表。</p>
+                <button id="batchTemplateBtn" class="btn secondary sm" type="button">下载模板 xlsx</button>
+              </div>
+            </div>
+            <div class="batch-step">
+              <div class="batch-step-no">2</div>
+              <div class="batch-step-body">
+                <h4>上传并校验用例表</h4>
+                <p>在模板中修改或新增行并保存，再选择该 .xlsx 文件；系统逐行解析并校验，问题会定位到具体行。</p>
+                <input id="batchXlsxInput" type="file" accept=".xlsx" hidden>
+                <div class="batch-upload-row">
+                  <button id="batchXlsxBtn" class="btn secondary sm" type="button">选择用例表 .xlsx</button>
+                  <span id="batchXlsxName" class="batch-file-name">未选择文件</span>
+                </div>
+              </div>
+            </div>
+            <div class="batch-step">
+              <div class="batch-step-no">3</div>
+              <div class="batch-step-body">
+                <h4>开始批量测试</h4>
+                <p>顺序运行所有启用（enabled=1）的 case，每个 case 的 CSV / 曲线 / 配置与汇总表写入同一批次文件夹。</p>
+                <div class="run-actions">
+                  <button id="batchCancelBtn" class="btn danger sm hidden" type="button">停止批量测试</button>
+                  <button id="batchStartBtn" class="btn run sm" type="button" disabled>开始批量测试</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="batchValidateBox" class="batch-validate hidden"></div>
+          <div class="progress-area">
+            <div class="progress-meta"><span id="batchProgressLabel">等待批量测试</span><span id="batchProgressPercent">0%</span></div>
+            <div class="progress-track"><div id="batchProgressBar" class="progress-fill"></div></div>
+            <div id="batchCurrentCase" class="batch-current hidden"></div>
+          </div>
+        </article>
+
+        <div id="batchResultArea" class="result-area hidden">
+          <div class="result-head">
+            <div><h3>批量结果对比</h3><p id="batchResultMeta"></p></div>
+            <div class="result-actions">
+              <a id="batchDownloadXlsx" class="btn secondary sm" href="#" download>下载汇总表 xlsx</a>
+              <a id="batchDownloadCsv" class="btn secondary sm" href="#" download>下载汇总表 csv</a>
+            </div>
+          </div>
+          <div id="batchWarnings" class="warnings hidden"></div>
+          <article class="card">
+            <div class="card-head"><div><h3>用例执行状态</h3><p>每个 case 的状态、耗时与产物下载</p></div></div>
+            <div class="table-wrap"><table id="batchCasesTable" class="batch-table"><thead></thead><tbody></tbody></table></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><div><h3>指标对比</h3><p>括号内为该用例相对基准用例（首个成功用例）的差值</p></div></div>
+            <div class="table-wrap"><table id="batchMetricsTable" class="batch-table"><thead></thead><tbody></tbody></table></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><div><h3>用例参数</h3><p>来自用例表各列的生效取值（留空时继承 GUI 当前设置）</p></div></div>
+            <div class="table-wrap"><table id="batchParamsTable" class="batch-table"><thead></thead><tbody></tbody></table></div>
+          </article>
+          <article class="card plot-card">
+            <div class="card-head">
+              <div><h3>曲线对比</h3><p>同一信号在不同 case 下的叠加曲线</p></div>
+              <div class="compare-picker">
+                <label for="batchCompareCol">对比信号</label>
+                <select id="batchCompareCol"></select>
+                <a id="batchOpenCompare" class="text-link" href="#" target="_blank" rel="noopener">新窗口查看</a>
+              </div>
+            </div>
+            <div id="batchCompareWrap" class="plot-wrap"><div class="plot-error">批量测试完成后选择信号查看叠加曲线</div></div>
+          </article>
+        </div>
+      </section>
     </main>
 
     <footer class="footer">

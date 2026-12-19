@@ -59,6 +59,7 @@ pymil_blocks/
 │   ├── server.py                 # 标准库 HTTP 服务 + JSON API
 │   ├── auto_wire.py              # FMU/Python 接口识别、自动接线、配置生成
 │   ├── sim_runner.py             # 后台仿真任务（进度/日志/CSV/曲线/指标）
+│   ├── batch_runner.py           # 批量测试（xlsx 模板/解析校验/批处理/汇总对比）
 │   ├── app_paths.py              # 源码/打包两种运行路径的只读资源与工作区
 │   └── static/                   # 前端页面（index.html / app.js / style.css）
 ├── AIpump/                       # 热泵泳池 AI 算法原始实现
@@ -129,6 +130,8 @@ python tests/smoke_test.py    # 框架自检
    每一行都可手动改接；并自动推导首步输出初值（`state:属性名` 或数值）。
 4. **运行与结果**：后台线程跑闭环仿真，实时回传进度、关键量与日志，
    完成后给出 CSV、曲线 PNG、指标卡与配置 YAML，可一键下载。
+5. **批量测试（第 05 节）**：用一张 xlsx 定义多组边界条件，一次批量运行并对比差异，
+   详见下文「4.1 批量测试」。
 
 四个内置示例（PID 恒温、AIpump 智能控制、字典接口比例控制）对应
 `algorithms/` 下三个算法，点「快速开始」即可看到自动识别与映射效果。
@@ -150,10 +153,83 @@ python gui_app.py --no-browser    # 只起服务，不自动开浏览器
 | 文件 | 职责 |
 | :--- | :--- |
 | `gui_app.py` | 入口：起服务、开浏览器、退出 |
-| `gui/server.py` | 标准库 HTTP 服务 + JSON API（上传/检测/运行/下载/退出） |
+| `gui/server.py` | 标准库 HTTP 服务 + JSON API（上传/检测/运行/下载/退出/批量） |
 | `gui/auto_wire.py` | FMU/Python 接口识别、自动接线、配置生成与覆盖项校验 |
-| `gui/sim_runner.py` | 后台仿真任务：进度、日志、CSV、曲线、指标 |
+| `gui/sim_runner.py` | 单次仿真任务：进度、日志、CSV、曲线、指标 |
+| `gui/batch_runner.py` | 批量测试：xlsx 模板生成与解析校验、后台批处理、汇总与对比图 |
 | `gui/static/` | 前端页面（`index.html` / `app.js` / `style.css`） |
+
+### 4.1 批量测试（xlsx 边界条件扫描）
+
+允许用一张 xlsx 表一次定义多组边界条件（控制器参数、对象参数、FMU 初始化参数、
+仿真时程、工况源与恒定工况等），每个 case 的结果自动保存到同一个批次文件夹并生成汇总与对比。
+
+**操作流程（界面第 05 节）**：
+
+1. 先在第 01~03 节加载模块并调好「基准配置」（单次仿真的当前参数值）。
+2. 点「下载模板 xlsx」：后端按当前界面参数生成 `pyMILtool_batch_template.xlsx`，
+   `cases` 工作表每行一个 case，默认给 3 行（`CASE_01`~`CASE_03`，值均预填当前界面参数），
+   同时附带「说明」工作表（字段表、类型、分组、默认值与填写规则）。
+3. 在 Excel 中修改或新增行后另存为 `.xlsx`，回到界面点「选择用例表 .xlsx」上传；
+   系统逐行解析并校验，在界面上显示校验结果（问题定位到具体行与字段）与参数预览表。
+4. 校验通过后点「开始批量测试」：后台线程按行顺序运行所有 `enabled=1` 的有效 case，
+   界面实时显示整体进度、当前 case 进度与每行状态（成功 / 失败 / 跳过）。
+5. 批量结束后在界面查看对比：执行状态表（含每个 case 的 CSV / 曲线 / 配置 / 日志下载）、
+   指标对比表（相对首个成功用例「基准」的差值）、用例参数表、可切换信号的叠加对比曲线，
+   以及汇总表 `summary.xlsx` / `summary.csv` 下载。
+
+**用例表列约定（`cases` 工作表）**：
+
+| 列 | 说明 |
+| :--- | :--- |
+| `case_id` | 用例标识，同表内必须唯一；留空按行号自动命名；用作结果子目录名（序号_清洗后的case_id） |
+| `enabled` | `1/0` 或 `TRUE/FALSE`，`0` 的 case 跳过且不创建结果目录 |
+| 控制器参数名（如 `target_temp`、`kp`） | 直接以参数名作列名，值覆盖控制器 `__init__` 参数 |
+| `plant_param.<名>` | Python 被控对象构造参数（仅 Python 模型） |
+| `plant_init.<名>` | FMU 初始化参数（如 `plant_init.Twat_init_C`） |
+| `sim.<名>` | `start_time` / `stop_time` / `step_size` / `plant_sample_time` / `algo_sample_time` |
+| `weather.source_type` | `csv` 或 `constant` |
+| `weather.csv_file` | CSV 工况文件，可写绝对路径或相对 xlsx 所在目录的路径 |
+| `weather.Tamb_db_C` / `RH` / `Tamb_pool_C` | `constant` 模式下的恒定工况值 |
+| `note`（或 `备注` / `comment`） | 备注，仅展示与写入汇总 |
+
+规则与边界：
+
+* **单元格留空表示沿用 GUI 当前设置**；填值才覆盖。模板生成时已把当前值全部填入，
+  所以只想改某几个参数时直接改对应单元格即可。
+* 未知列名、表头重复、`case_id` 重复、数值/布尔/枚举类型错误、启用 case 的覆盖项通不过
+  `build_run_config` 校验（如时间参数不合法、必填参数缺失）都会在校验阶段报错并定位到行；
+  `enabled=0` 的行即使填错只给提示不会阻塞。
+* 单个 case 在运行期抛异常只标记该 case 为 `failed` 并记录日志，不影响整批其余用例。
+* 数值列请填数字（避免带单位与公式）；布尔填 `TRUE/FALSE` 或 `1/0`；JSON 类型参数填合法 JSON。
+* 批量运行期间单次仿真按钮禁用，反之亦然；可随时点「停止批量测试」，当前步结束后剩余用例标记为已停止。
+
+**输出目录结构**（工作目录 `results/batch/<批次号>/`）：
+
+```
+results/batch/<批次号>/
+├── <原始用例表>.xlsx             # 本次使用的用例表副本
+├── summary.xlsx                  # 汇总：case × 参数 × 指标
+├── summary.csv                   # 同内容 CSV（UTF-8 BOM）
+├── batch_meta.json               # 批次元数据（状态、耗时、每 case 参数/指标/错误）
+├── compare/<信号>.png            # 界面选择的叠加对比曲线（首次查看时生成并缓存）
+└── cases/
+    ├── 01_CASE_01/
+    │   ├── simulation_config.yaml
+    │   ├── simulation_results.csv
+    │   ├── simulation_plot.png
+    │   └── run_log.txt
+    └── ...
+```
+
+汇总指标：初始/终态/峰值水温、设定目标、终态误差、平均/最低/最高频率、平均/峰值制热功率、
+平均输入功率、运行平均 COP、仿真时长、仿真点数；无 `Twat_C` 的通用模型退化为前 6 个数值列的末值/峰值。
+
+**相关 API**（本地 HTTP，供界面调用）：`POST /api/batch/template`（生成模板）、
+`POST /api/batch/validate`（校验用例表，返回 `valid` 与逐行 `errors/warnings`）、
+`POST /api/batch/start`（启动批次返回 `batch_id`）、`GET /api/batch/<id>`（轮询快照）、
+`POST /api/batch/<id>/cancel`（停止）、`GET /api/batch/<id>/summary.xlsx|summary.csv`、
+`GET /api/batch/<id>/cases/<idx>/csv|plot|config|log`、`GET /api/batch/<id>/compare/<列名>.png`。
 
 ---
 
@@ -169,7 +245,7 @@ pyinstaller pyMILtool.spec
 产物在 `dist/pyMILtool/`，双击 `pyMILtool.exe` 即启动并自动打开浏览器。
 打包时会把内置 FMU（`FMU_HP_Tank_RLF.fmu`）、`algorithms/`、`AIpump/`、
 `data/`、`config/` 与前端静态资源一并放入只读资源区；用户导入的文件与
-仿真结果写在与 exe 同级的 `imports/`、`results/gui/` 下（不可写时回退到
+仿真结果写在与 exe 同级的 `imports/`、`results/gui/`、`results/batch/` 下（不可写时回退到
 `%LOCALAPPDATA%\pyMILtool`）。
 
 几点说明：
@@ -178,7 +254,7 @@ pyinstaller pyMILtool.spec
   本地服务**，也可在页面右上角点「退出程序」。
 * 打包只纳入 `fmpy` 的 FMI 核心子模块（`fmi1/fmi2/fmi3`、`model_description`、
   `simulation`、`util`），排除了依赖 dash/plotly/PySide 的 `fmpy.gui/webapp` 与
-  仅在 `fmpy.util` 惰性引用的 `scipy`，单目录体积约 130 MB。
+  仅在 `fmpy.util` 惰性引用的 `scipy`，单目录体积约 140 MB。
 * 若要改成单文件 exe（`--onefile`），在 `.spec` 里把 `COLLECT` 换成把
   `a.binaries`、`a.datas` 并进 `EXE`，代价是启动变慢、首启需解压到临时目录。
 

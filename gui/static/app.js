@@ -36,6 +36,17 @@ const state = {
   pollTimer: null,
   pollFailures: 0,
   logCollapsed: false,
+  batch: {
+    xlsxPath: "",
+    xlsxName: "",
+    validation: null,
+    id: null,
+    running: false,
+    pollTimer: null,
+    pollFailures: 0,
+    snapshot: null,
+    compareColumn: "",
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -175,6 +186,7 @@ async function init() {
   }
   renderImportCards();
   renderMapping();
+  renderBatch();
   updateSections();
   refreshReadiness();
 }
@@ -274,11 +286,22 @@ function bindEvents() {
   $("cancelBtn").addEventListener("click", cancelSimulation);
   $("toggleLogBtn").addEventListener("click", toggleLog);
   $("exitBtn").addEventListener("click", exitApp);
+
+  // 批量测试
+  $("batchTemplateBtn").addEventListener("click", downloadBatchTemplate);
+  $("batchXlsxBtn").addEventListener("click", () => { if (guardIdle()) $("batchXlsxInput").click(); });
+  $("batchXlsxInput").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (file) importBatchXlsx(file);
+  });
+  $("batchStartBtn").addEventListener("click", startBatch);
+  $("batchCancelBtn").addEventListener("click", cancelBatch);
 }
 
 function guardIdle() {
-  if (state.running) {
-    showToast("仿真运行中，请先停止仿真再更换模块", "error");
+  if (state.running || (state.batch && state.batch.running)) {
+    showToast("仿真或批量测试运行中，请先停止后再更换模块", "error");
     return false;
   }
   return true;
@@ -551,6 +574,7 @@ async function inspectResources(keepBusy = false) {
     state.sessionId = res.session_id;
     state.det = res;
     initValuesFromDetection(res);
+    resetBatchSelection();
     clearAlert();
     resetRunView();
     renderAll();
@@ -607,13 +631,14 @@ function renderAll() {
   renderPlantConfig();
   renderWeather();
   renderSimSettings();
+  renderBatch();
   updateSections();
   refreshReadiness();
 }
 
 function updateSections() {
   const locked = !state.det;
-  ["mappingSection", "configSection", "runSection"].forEach((id) => {
+  ["mappingSection", "configSection", "runSection", "batchSection"].forEach((id) => {
     $(id).classList.toggle("is-locked", locked);
   });
 }
@@ -1522,6 +1547,12 @@ function refreshReadiness() {
     hint.classList.remove("error-text");
     return;
   }
+  if (state.batch && state.batch.running) {
+    runBtn.disabled = true;
+    hint.textContent = "批量测试运行中，单次仿真暂不可用；可在下方查看批量进度。";
+    hint.classList.remove("error-text");
+    return;
+  }
   if (!state.det || !state.values) {
     runBtn.disabled = true;
     hint.textContent = "请先导入被控对象与控制器。";
@@ -1745,6 +1776,489 @@ function toggleLog() {
   const card = $("toggleLogBtn").closest(".log-card");
   card.classList.toggle("collapsed", state.logCollapsed);
   $("toggleLogBtn").textContent = state.logCollapsed ? "展开" : "收起";
+}
+
+// ---------------------------------------------------------------------
+// 批量测试（xlsx 用例）
+// ---------------------------------------------------------------------
+function batchStatusLabel(status) {
+  return ({
+    queued: "排队中", running: "运行中", succeeded: "成功", failed: "失败",
+    skipped: "已跳过", cancelled: "已停止", completed: "已完成",
+  })[status] || status;
+}
+
+function formatBatchValue(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+  if (typeof value === "number") return formatCell(value);
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function resetBatchSelection() {
+  const b = state.batch;
+  if (!b || b.running) return;
+  if (b.pollTimer) {
+    clearTimeout(b.pollTimer);
+    b.pollTimer = null;
+  }
+  b.xlsxPath = "";
+  b.xlsxName = "";
+  b.validation = null;
+  b.id = null;
+  b.snapshot = null;
+  b.compareColumn = "";
+  $("batchXlsxName").textContent = "未选择文件";
+  $("batchValidateBox").classList.add("hidden");
+  $("batchValidateBox").innerHTML = "";
+  $("batchResultArea").classList.add("hidden");
+  $("batchProgressBar").style.width = "0%";
+  $("batchProgressBar").className = "progress-fill";
+  $("batchProgressLabel").textContent = "等待批量测试";
+  $("batchProgressPercent").textContent = "0%";
+  $("batchCurrentCase").classList.add("hidden");
+  $("batchProgressLabel").textContent = "等待批量测试";
+}
+
+function renderBatch() {
+  const b = state.batch;
+  if (!b) return;
+  const hasDet = !!state.det && !!state.values;
+  $("batchTemplateBtn").disabled = !hasDet || b.running;
+  $("batchXlsxBtn").disabled = !hasDet || b.running;
+  const v = b.validation;
+  const startReady = hasDet && v && v.valid && v.enabled_count > 0 && !b.running && !state.running;
+  $("batchStartBtn").disabled = !startReady;
+  $("batchCancelBtn").classList.toggle("hidden", !b.running);
+  $("batchCancelBtn").disabled = false;
+
+  const badge = $("batchSummaryBadge");
+  if (!v) {
+    badge.textContent = hasDet ? "尚未选择用例表" : "等待导入模块";
+    badge.className = "summary-badge";
+  } else if (!v.valid) {
+    badge.textContent = `校验失败 · ${v.errors.length} 处问题`;
+    badge.className = "summary-badge warn";
+  } else {
+    badge.textContent = `${v.case_count} 个用例 · ${v.enabled_count} 个启用` + (v.warnings.length ? ` · ${v.warnings.length} 条提示` : "");
+    badge.className = "summary-badge good";
+  }
+  renderBatchValidation();
+}
+
+function renderBatchValidation() {
+  const box = $("batchValidateBox");
+  const v = state.batch.validation;
+  if (!v) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  const parts = [];
+  parts.push(`<div class="batch-validate-head">` +
+    `<span class="summary-badge ${v.valid ? "good" : "warn"}">${v.valid ? "校验通过" : "校验未通过"}</span>` +
+    `<span>共 ${v.case_count} 个用例，${v.enabled_count} 个启用</span>` +
+    (v.warnings && v.warnings.length ? `<span>· ${v.warnings.length} 条提示</span>` : "") +
+    `</div>`);
+  if (v.errors && v.errors.length) {
+    parts.push(`<ul class="batch-issue-list errors">` + v.errors.map((err) => {
+      const where = err.row ? `第 ${err.row} 行` : "";
+      const id = err.case_id ? `（${err.case_id}）` : "";
+      return `<li>${esc(where + id)} ${esc(err.message)}</li>`;
+    }).join("") + `</ul>`);
+  }
+  if (v.warnings && v.warnings.length) {
+    parts.push(`<ul class="batch-issue-list warnings">` + v.warnings.map((w) => `<li>${esc(w)}</li>`).join("") + `</ul>`);
+  }
+  if (v.cases && v.cases.length) {
+    const cols = (v.columns || []).filter((col) => v.cases.some((c) => c.values && c.values[col.header] !== null && c.values[col.header] !== undefined && c.values[col.header] !== ""));
+    const shownCols = cols.slice(0, 14);
+    parts.push(`<div class="table-wrap"><table class="batch-table"><thead><tr>` +
+      `<th>case_id</th><th>启用</th><th>备注</th>` +
+      shownCols.map((col) => `<th>${esc(col.header)}</th>`).join("") +
+      `</tr></thead><tbody>` +
+      v.cases.map((c) => `<tr>` +
+        `<td><code>${esc(c.case_id)}</code></td>` +
+        `<td>${c.enabled ? "1" : "0"}</td>` +
+        `<td>${esc(c.note || "")}</td>` +
+        shownCols.map((col) => `<td>${esc(formatBatchValue(c.values[col.header]))}</td>`).join("") +
+        `</tr>`).join("") +
+      `</tbody></table></div>`);
+    if (cols.length > shownCols.length) {
+      parts.push(`<div class="field-help">仅预览前 ${shownCols.length} 个非空参数列，另有 ${cols.length - shownCols.length} 列已解析。</div>`);
+    }
+  }
+  box.className = "batch-validate" + (v.valid ? "" : " has-error");
+  box.innerHTML = parts.join("");
+}
+
+async function downloadBatchTemplate() {
+  const { overrides, errors } = collectPayload();
+  if (errors.length || !overrides) {
+    showAlert(`无法生成模板：${errors[0] || "配置尚未就绪"}`, "error");
+    return;
+  }
+  try {
+    const resp = await fetch("/api/batch/template", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: state.sessionId, overrides }),
+    });
+    if (!resp.ok) {
+      let message = `请求失败（HTTP ${resp.status}）`;
+      try {
+        const data = await resp.json();
+        if (data && data.error) message = data.error;
+      } catch (err) { /* 非 JSON 响应 */ }
+      throw new Error(message);
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "pyMILtool_batch_template.xlsx";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    showToast("模板已下载：修改或新增 case 后重新上传", "success");
+  } catch (err) {
+    showAlert(`生成模板失败：${err.message}`, "error");
+  }
+}
+
+async function importBatchXlsx(file) {
+  if (!guardIdle()) return;
+  if (!file.name.toLowerCase().endsWith(".xlsx")) {
+    showAlert("批量测试用例表需要选择 .xlsx 文件", "error");
+    return;
+  }
+  const { overrides, errors } = collectPayload();
+  if (errors.length || !overrides) {
+    showAlert(`请先完善当前配置：${errors[0] || "配置尚未就绪"}`, "error");
+    return;
+  }
+  setBusy(true);
+  try {
+    const up = await uploadFiles([{ file, relativePath: "" }]);
+    state.batch.xlsxPath = up.path;
+    state.batch.xlsxName = up.name || file.name;
+    state.batch.validation = null;
+    state.batch.id = null;
+    state.batch.snapshot = null;
+    $("batchXlsxName").textContent = state.batch.xlsxName;
+    $("batchResultArea").classList.add("hidden");
+    await validateBatch();
+  } catch (err) {
+    showAlert(`上传用例表失败：${err.message}`, "error");
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function validateBatch() {
+  const b = state.batch;
+  if (!b.xlsxPath || !state.sessionId) return false;
+  const { overrides, errors } = collectPayload();
+  if (errors.length || !overrides) {
+    showAlert(`请先完善当前配置：${errors[0] || "配置尚未就绪"}`, "error");
+    return false;
+  }
+  try {
+    const res = await api("/api/batch/validate", {
+      method: "POST",
+      body: JSON.stringify({ session_id: state.sessionId, xlsx_path: b.xlsxPath, overrides }),
+    });
+    b.validation = res;
+    renderBatch();
+    if (res.valid) showToast(`用例表校验通过：${res.case_count} 个用例，${res.enabled_count} 个启用`, "success");
+    else showAlert(`用例表有 ${res.errors.length} 处问题，请修改后重新上传`, "error");
+    return res.valid;
+  } catch (err) {
+    b.validation = null;
+    renderBatch();
+    showAlert(`校验用例表失败：${err.message}`, "error");
+    return false;
+  }
+}
+
+async function startBatch() {
+  const b = state.batch;
+  if (b.running || state.running) return;
+  const { overrides, errors } = collectPayload();
+  if (errors.length || !overrides) {
+    showAlert(errors[0] || "配置尚未就绪", "error");
+    return;
+  }
+  if (!b.xlsxPath) {
+    showAlert("请先选择批量测试用例表 .xlsx", "error");
+    return;
+  }
+  if (!b.validation || !b.validation.valid) {
+    showAlert("用例表尚未通过校验，请先上传并通过校验", "error");
+    return;
+  }
+  clearAlert();
+  b.running = true;
+  b.pollFailures = 0;
+  b.id = null;
+  b.snapshot = null;
+  b.compareColumn = "";
+  $("batchResultArea").classList.add("hidden");
+  $("batchProgressBar").style.width = "0%";
+  $("batchProgressBar").className = "progress-fill running";
+  $("batchProgressLabel").textContent = "正在提交批量测试任务…";
+  $("batchProgressPercent").textContent = "0%";
+  $("batchCurrentCase").classList.add("hidden");
+  renderBatch();
+  refreshReadiness();
+  try {
+    const res = await api("/api/batch/start", {
+      method: "POST",
+      body: JSON.stringify({ session_id: state.sessionId, xlsx_path: b.xlsxPath, overrides }),
+    });
+    b.id = res.batch_id;
+    scheduleBatchPoll(150);
+  } catch (err) {
+    b.running = false;
+    renderBatch();
+    refreshReadiness();
+    $("batchProgressLabel").textContent = "批量任务提交失败";
+    $("batchProgressBar").className = "progress-fill failed";
+    showAlert(`无法启动批量测试：${err.message}`, "error");
+  }
+}
+
+function scheduleBatchPoll(delay) {
+  const b = state.batch;
+  if (b.pollTimer) clearTimeout(b.pollTimer);
+  b.pollTimer = setTimeout(pollBatch, delay);
+}
+
+async function pollBatch() {
+  const b = state.batch;
+  b.pollTimer = null;
+  if (!b.id || !b.running) return;
+  try {
+    const data = await api(`/api/batch/${b.id}`);
+    b.pollFailures = 0;
+    b.snapshot = data.batch;
+    renderBatchJob(data.batch);
+    if (["completed", "failed", "cancelled"].includes(data.batch.status)) {
+      b.running = false;
+      b.pollTimer = null;
+      renderBatch();
+      refreshReadiness();
+      if (data.batch.status === "completed") {
+        showToast(`批量测试完成：${data.batch.completed_cases}/${data.batch.enabled_cases} 个用例已执行`, "success");
+      } else if (data.batch.status === "failed") {
+        showAlert(`批量测试失败：${data.batch.error || "未知错误"}`, "error");
+      } else {
+        showToast("批量测试已停止");
+      }
+      return;
+    }
+    scheduleBatchPoll(450);
+  } catch (err) {
+    b.pollFailures += 1;
+    if (b.pollFailures >= 5) {
+      b.running = false;
+      b.pollTimer = null;
+      renderBatch();
+      refreshReadiness();
+      showAlert(`与本地服务的连接中断：${err.message}`, "error");
+      return;
+    }
+    scheduleBatchPoll(800);
+  }
+}
+
+async function cancelBatch() {
+  const b = state.batch;
+  if (!b.id || !b.running) return;
+  const btn = $("batchCancelBtn");
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/batch/${b.id}/cancel`, { method: "POST", body: "{}" });
+    if (res.cancelled) showToast("已发送停止请求，当前用例完成后停止");
+    else showToast("批量任务已结束，无需停止");
+  } catch (err) {
+    showAlert(`停止批量测试失败：${err.message}`, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderBatchJob(batch) {
+  const total = batch.enabled_cases || 0;
+  const done = batch.completed_cases || 0;
+  let label = "等待批量测试";
+  if (batch.status === "queued") label = "批量任务排队中…";
+  else if (batch.status === "running") {
+    label = `批量运行中 · 已完成 ${done}/${total} 个用例` +
+      (batch.current_case ? ` · 当前 ${batch.current_case}` : "") +
+      ` · 已用 ${formatNumber(batch.elapsed, 1)} s`;
+  } else if (batch.status === "completed") {
+    const cases = batch.cases || [];
+    const ok = cases.filter((c) => c.status === "succeeded").length;
+    const failed = cases.filter((c) => c.status === "failed").length;
+    label = `批量测试完成 · 成功 ${ok} 个` + (failed ? ` · 失败 ${failed} 个` : "") +
+      ` · 用时 ${formatNumber(batch.elapsed, 1)} s`;
+  } else if (batch.status === "cancelled") {
+    label = `批量测试已停止 · 已完成 ${done}/${total} 个用例`;
+  } else if (batch.status === "failed") {
+    label = `批量测试失败：${batch.error || "未知错误"}`;
+  }
+  $("batchProgressLabel").textContent = label;
+  $("batchProgressPercent").textContent = `${formatNumber(batch.progress, 1)}%`;
+  $("batchProgressBar").style.width = `${Math.max(0, Math.min(100, Number(batch.progress) || 0))}%`;
+  $("batchProgressBar").className = `progress-fill ${batch.status === "completed" ? "succeeded" : batch.status}`;
+
+  const current = (batch.cases || []).find((c) => c.status === "running");
+  const currentEl = $("batchCurrentCase");
+  if (current) {
+    currentEl.textContent = `当前用例：${current.case_id} · 进度 ${formatNumber(current.progress, 1)}%${current.note ? ` · 备注：${current.note}` : ""}`;
+    currentEl.classList.remove("hidden");
+  } else {
+    currentEl.classList.add("hidden");
+  }
+
+  renderBatchCasesTable(batch);
+  if (batch.status === "running" || batch.status === "queued") return;
+  $("batchResultArea").classList.remove("hidden");
+  renderBatchResults(batch);
+}
+
+function renderBatchCasesTable(batch) {
+  const table = $("batchCasesTable");
+  const thead = table.querySelector("thead");
+  const tbody = table.querySelector("tbody");
+  thead.innerHTML = `<tr><th>#</th><th>case_id</th><th>状态</th><th>进度</th><th>耗时 (s)</th><th>备注</th><th>结果</th><th>错误信息</th></tr>`;
+  tbody.innerHTML = (batch.cases || []).map((c) => {
+    const links = [];
+    if (c.csv_url) links.push(`<a href="${c.csv_url}" download>CSV</a>`);
+    if (c.plot_url) links.push(`<a href="${c.plot_url}" target="_blank" rel="noopener">曲线</a>`);
+    if (c.config_url) links.push(`<a href="${c.config_url}" download>配置</a>`);
+    if (c.log_url) links.push(`<a href="${c.log_url}" target="_blank" rel="noopener">日志</a>`);
+    const progress = c.status === "running" || c.status === "succeeded"
+      ? `<span class="batch-cell-progress"><span class="bar"><i style="width:${Math.max(0, Math.min(100, Number(c.progress) || 0))}%"></i></span><span>${formatNumber(c.progress, 0)}%</span></span>`
+      : "—";
+    return `<tr>` +
+      `<td>${Number(c.index) + 1}</td>` +
+      `<td><code>${esc(c.case_id)}</code></td>` +
+      `<td><span class="batch-status ${esc(c.status)}">${esc(batchStatusLabel(c.status))}</span></td>` +
+      `<td>${progress}</td>` +
+      `<td class="num">${c.status === "running" || c.status === "succeeded" || c.status === "failed" || c.status === "cancelled" ? formatNumber(c.elapsed, 2) : "—"}</td>` +
+      `<td>${esc(c.note || "")}</td>` +
+      `<td>${links.length ? `<span class="batch-links">${links.join("")}</span>` : "—"}</td>` +
+      `<td>${c.error ? `<span class="batch-ellipsis" title="${esc(c.error)}">${esc(c.error)}</span>` : "—"}</td>` +
+      `</tr>`;
+  }).join("");
+}
+
+function renderBatchResults(batch) {
+  const cases = batch.cases || [];
+  const folder = batch.folder || "";
+  $("batchResultMeta").textContent = `共 ${batch.total_cases} 个用例（启用 ${batch.enabled_cases}，完成 ${batch.completed_cases}）· 用时 ${formatNumber(batch.elapsed, 2)} s · 输出目录：${folder}`;
+  $("batchDownloadXlsx").href = batch.summary_url || "#";
+  $("batchDownloadCsv").href = batch.summary_csv_url || "#";
+
+  const warningsBox = $("batchWarnings");
+  const warnings = batch.warnings || [];
+  if (warnings.length) {
+    warningsBox.classList.remove("hidden");
+    warningsBox.innerHTML = `<strong>批量测试提示（${warnings.length} 条）</strong><ul>${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`;
+  } else {
+    warningsBox.classList.add("hidden");
+    warningsBox.innerHTML = "";
+  }
+  renderBatchCasesTable(batch);
+
+  const metrics = batch.metrics || [];
+  const okCases = cases.filter((c) => c.status === "succeeded");
+  const baseline = okCases.length ? okCases[0] : null;
+
+  // ---- 指标对比表：值 + 相对基准差值 ----
+  const mTable = $("batchMetricsTable");
+  const mHead = `<tr><th>case_id</th><th>状态</th>` +
+    metrics.map((m) => `<th class="num">${esc(m.label)}${m.unit ? ` (${esc(m.unit)})` : ""}</th>`).join("") +
+    `</tr>`;
+  mTable.querySelector("thead").innerHTML = mHead;
+  mTable.querySelector("tbody").innerHTML = cases.map((c) => {
+    const isBaseline = baseline && c.index === baseline.index;
+    const cells = metrics.map((m) => {
+      const value = c.metrics ? c.metrics[m.key] : null;
+      if (c.status !== "succeeded" || value === null || value === undefined || !Number.isFinite(Number(value))) {
+        return `<td class="num">—</td>`;
+      }
+      const num = Number(value);
+      let deltaHtml = "";
+      if (baseline && !isBaseline && baseline.metrics) {
+        const baseVal = baseline.metrics[m.key];
+        if (baseVal !== null && baseVal !== undefined && Number.isFinite(Number(baseVal))) {
+          const diff = num - Number(baseVal);
+          if (Math.abs(diff) > 1e-9) {
+            const shown = parseFloat(diff.toPrecision(3));
+            const sign = shown > 0 ? "+" : "";
+            deltaHtml = `<span class="batch-delta ${diff > 0 ? "pos" : "neg"}" title="相对基准 ${esc(baseline.case_id)} 的变化">${sign}${shown}</span>`;
+          }
+        }
+      }
+      return `<td class="num">${esc(formatCell(num))}${isBaseline ? `<span class="batch-base-tag">基准</span>` : ""}${deltaHtml}</td>`;
+    }).join("");
+    return `<tr class="${isBaseline ? "is-baseline" : ""}">` +
+      `<td><code>${esc(c.case_id)}</code></td>` +
+      `<td><span class="batch-status ${esc(c.status)}">${esc(batchStatusLabel(c.status))}</span></td>` +
+      cells + `</tr>`;
+  }).join("");
+
+  // ---- 用例参数表 ----
+  const pTable = $("batchParamsTable");
+  const paramCols = (batch.columns || []).filter((header) => cases.some((c) => {
+    const val = c.values ? c.values[header] : undefined;
+    return val !== null && val !== undefined && val !== "";
+  }));
+  pTable.querySelector("thead").innerHTML = `<tr><th>case_id</th><th>状态</th>` +
+    paramCols.map((h) => `<th>${esc(h)}</th>`).join("") + `</tr>`;
+  pTable.querySelector("tbody").innerHTML = cases.map((c) => `<tr>` +
+    `<td><code>${esc(c.case_id)}</code></td>` +
+    `<td><span class="batch-status ${esc(c.status)}">${esc(batchStatusLabel(c.status))}</span></td>` +
+    paramCols.map((h) => `<td>${esc(formatBatchValue(c.values ? c.values[h] : null))}</td>`).join("") +
+    `</tr>`).join("");
+
+  // ---- 曲线对比 ----
+  const select = $("batchCompareCol");
+  const options = batch.available_columns || [];
+  if (!options.length) {
+    select.innerHTML = "";
+    $("batchCompareWrap").innerHTML = `<div class="plot-error">没有可对比的数值结果列</div>`;
+    $("batchOpenCompare").href = "#";
+    return;
+  }
+  let chosen = state.batch.compareColumn;
+  if (!chosen || !options.includes(chosen)) {
+    chosen = options[0];
+    state.batch.compareColumn = chosen;
+  }
+  select.innerHTML = options.map((col) => `<option value="${esc(col)}" ${col === chosen ? "selected" : ""}>${esc(col)}</option>`).join("");
+  select.onchange = () => {
+    state.batch.compareColumn = select.value;
+    updateBatchCompareImage(batch.id, select.value);
+  };
+  updateBatchCompareImage(batch.id, chosen);
+}
+
+function updateBatchCompareImage(batchId, column) {
+  const wrap = $("batchCompareWrap");
+  const url = `/api/batch/${batchId}/compare/${encodeURIComponent(column)}.png?t=${Date.now()}`;
+  $("batchOpenCompare").href = url;
+  wrap.innerHTML = `<img id="batchCompareImg" alt="批量对比曲线 ${esc(column)}">`;
+  const img = $("batchCompareImg");
+  img.addEventListener("error", () => {
+    wrap.innerHTML = `<div class="plot-error">对比曲线生成失败，该信号可能没有成功用例数据。</div>`;
+  });
+  img.src = url;
 }
 
 async function exitApp() {
