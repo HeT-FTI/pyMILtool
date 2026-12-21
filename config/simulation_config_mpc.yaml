@@ -1,0 +1,116 @@
+# MPC 热泵泳池机 MIL 联合仿真配置
+#
+# 与 simulation_config.yaml（PID 基线）结构一致，只是把 blocks.algo 换成
+# algorithms/mpc_pool_controller.MPCPoolController，物理模型换成带 T_out 输出的
+# FMU_HP_Tank_weather_Tout.fmu。运行：
+#     python main.py --config config/simulation_config_mpc.yaml
+#
+# 闭环结构：MPC 算法每 0.5 h 决策一次转速 freq_Hz；真值 FMU 每 5 s 积分一次，
+# 气象（气温/湿度/风速/降雨/太阳辐射）由算法从柏林天气预报 CSV 读取并输出给 FMU
+# （0.5 h 零阶保持）；电价由算法从柏林电价 CSV 读取并按 48 h 周期循环补齐到 7 天。
+
+simulation:
+  start_time: 0.0
+  stop_time: 7.0*24.0*3600.0   # 7 天 = 604800 s，与柏林 7 天预报对齐
+  step_size: 5.0
+  progress_columns: [Twat_C, freq_Hz, T_out_C, Q_HP_kW, COP]
+
+# ---------------------------------------------------------------------------
+# 环境工况源：本配置由 MPC 算法自供气象（见 blocks.algo.outputs），
+# weather 仅作为调度器的占位源，FMU 不直接引用 weather.*。
+# ---------------------------------------------------------------------------
+weather:
+  source_type: "constant"
+  constant_condition:
+    Tamb_db_C: 13.0
+    RH: 80.0
+    Tamb_pool_C: 13.0
+
+blocks:
+  # 物理模型：热泵 + 泳池合并 FMU（Dymola，含出水温度 T_out_C 输出）
+  plant:
+    type: fmu
+    path: "./FMU_HP_Tank_weather_Tout.fmu"
+    instance_name: FMU_HP_Tank_weather_Tout_Inst
+    sample_time: 5.0
+    init:
+      Twat_init_C: 13.0        # 初始水温 (℃)，与算法 init_temp 一致
+    inputs:
+      Tamb_db_C: algo.Tamb_db_C
+      RH_pct: algo.RH_pct
+      freq_Hz: algo.freq_Hz
+      wind_ms: algo.wind_ms
+      rain_mm_h: algo.rain_mm_h
+      solar_W_m2: algo.solar_W_m2
+    outputs: [Twat_C, Q_HP_W, Power_HP_W, T_out_C]
+
+  # MPC 决策核心：三层反馈 + 内层 DP + 在线辨识
+  algo:
+    type: python
+    module: algorithms.mpc_pool_controller
+    class: MPCPoolController
+    sample_time: 1800.0        # MPC 控制步长 0.5 h（与 dt_ctl_s 一致）
+    params:
+      target_temp: 18.0        # 目标水温 (℃)
+      init_temp: 13.0          # 初始水温 (℃)，与 plant.init.Twat_init_C 一致
+      freq_init: 100.0         # 首步前占位频率 (Hz)
+      horizon: 96              # 内层 DP 前瞻 48 h
+      t_end_h: 168.0           # 档位软截止 7 天
+      horizon_h: 168.0         # 预报序列长度 7 天
+      weather_csv: "柏林未来7天天气预报.csv"
+      price_csv: "柏林未来48小时电价.csv"
+      t0_base: "2026-09-15T00:00"
+      identifier_enabled: true
+      verbose: true
+    inputs:
+      Twat_C: plant.Twat_C
+      Power_HP_W: plant.Power_HP_W
+      T_out_C: plant.T_out_C
+    outputs:
+      freq_Hz: freq
+      Tamb_db_C: Tamb_db_C
+      RH_pct: RH_pct
+      wind_ms: wind_ms
+      rain_mm_h: rain_mm_h
+      solar_W_m2: solar_W_m2
+    state:
+      target_temp: target_temp
+      mode: mode
+      t_h: t_h
+    initial_outputs:
+      freq_Hz: "state:current_freq"
+      Tamb_db_C: "state:tamb_db_c"
+      RH_pct: "state:rh_pct"
+      wind_ms: "state:wind_ms"
+      rain_mm_h: "state:rain_mm_h"
+      solar_W_m2: "state:solar_w_m2"
+
+execution_order: [algo, plant]
+
+columns:
+  time_s: time
+  time_h: "time_s/3600"
+  Tamb_db_C: algo.Tamb_db_C
+  RH_pct: algo.RH_pct
+  wind_ms: algo.wind_ms
+  rain_mm_h: algo.rain_mm_h
+  solar_W_m2: algo.solar_W_m2
+  Twat_C: plant.Twat_C
+  T_out_C: plant.T_out_C
+  target_temp_C: algo.target_temp
+  temp_error_C: "target_temp_C-Twat_C"
+  mode: algo.mode
+  t_h: algo.t_h
+  freq_Hz: algo.freq_Hz
+  Q_HP_W: plant.Q_HP_W
+  Q_HP_kW: "Q_HP_W/1000"
+  Power_HP_W: plant.Power_HP_W
+  Power_HP_kW: "Power_HP_W/1000"
+  COP: "safe_div(Q_HP_W, Power_HP_W)"
+
+output:
+  output_dir: "results/mpc"
+  csv_name: "simulation_results.csv"
+  plot_name: "simulation_plot.png"
+  save_csv: true
+  save_plot: true
